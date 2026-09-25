@@ -79,9 +79,11 @@ enum Cmd {
         /// 同步根目录(缺省用设置里该网盘的)
         sync_root: Option<String>,
     },
-    /// 启动系统托盘(右下角图标:开关同步/自启/设置/进度;自动带起同步,日常入口)。
-    /// 双击桌面图标 = 打开网盘文件夹(托盘没跑就顺手带起);--quiet 供开机自启,
-    /// 只起托盘不弹文件夹
+    /// 启动系统托盘(右下角图标:各盘开关同步/自启/设置/进度)。
+    /// **双盘同挂**:托盘给每个已登录的网盘各起一个同步子进程,同时在线;
+    /// 设置窗口里新登录的盘,托盘下一个轮询周期自动把它挂上。
+    /// 双击桌面图标 = 打开已登录网盘的文件夹(托盘没跑就顺手带起);
+    /// --quiet 供开机自启,只起托盘不弹文件夹
     #[cfg(windows)]
     Tray {
         /// 静默启动(开机自启用):不弹资源管理器窗口
@@ -228,12 +230,17 @@ fn main() -> Result<()> {
             win::run(&st, kind)?;
         },
         #[cfg(windows)]
-        Cmd::Tray { quiet } => win::tray::run(kind, quiet)?,
+        Cmd::Tray { quiet } => win::tray::run(quiet)?,
         #[cfg(windows)]
         Cmd::Config => win::config_gui::run()?,
         #[cfg(windows)]
         Cmd::Progress => {
-            menu::progress_view(kind);
+            // 带了 --backend 只看那个盘;不带 = 全部(托盘「传输进度…」走这)
+            if cli.backend.is_some() {
+                menu::progress_view(kind);
+            } else {
+                menu::progress_view_all();
+            }
             pause_before_exit();
         }
         #[cfg(windows)]

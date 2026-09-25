@@ -1,9 +1,21 @@
 //! 系统托盘(M6):OneDrive 式日常入口——右下角图标,右键菜单开/关同步、
 //! 开机自启、设置、进度、退出,日常使用不用开终端。
 //!
-//! 形态是**子进程模型**:托盘进程管理一个隐藏的 `bdfs sync` 子进程——
-//! 同步崩溃不连坐托盘;托盘被杀,子进程孤儿但继续工作(互斥+停止事件仍在),
+//! M9 起是**双盘同挂**:托盘不再绑单个网盘,而是给每个网盘(PanKind::all())
+//! 开一个 SyncSlot——**已登录的网盘自动开始同步**,登录完一个盘(设置窗口里
+//! 完成授权)下一个轮询周期它自己就挂上了,这就是"开启之后自己同时挂载"。
+//!
+//! 形态是**子进程模型**:托盘进程管理隐藏的 `bdfs --backend <盘> sync` 子进程
+//! ——同步崩溃不连坐托盘;托盘被杀,子进程孤儿但继续工作(互斥+停止事件仍在),
 //! 下次 `bdfs tray` 用 OpenMutexW 探到"外部同步"就接管显示。
+//!
+//! 每个槽的状态机:
+//! - Stopped --(已登录且未 park)--> Ours(自动拉起;设置窗口登录新盘也走这)
+//! - Ours 退出:活了 ≥60s 按"自然退出"回到 Stopped(轮询会再拉,守护语义);
+//!   秒退(<60s)判为起不来,**park 住不再自动拉**,菜单手动启动才解除——
+//!   防止凭据坏了的盘无限崩溃循环
+//! - 用户点「停止」→ park,不再自动拉;点「启动」解除 park
+//! - 任何时刻外部进程占着该盘互斥 → 显示为 External(能停,不管退出)
 //!
 //! 两条硬规则:
 //! - **FreeConsole 之后本进程零 println**(写已脱离的控制台句柄会 panic),
@@ -22,18 +34,22 @@ use std::time::{Duration, Instant};
 /// 托盘自己的单实例互斥(与 sync 的分开:允许"托盘在跑 + 别处又起 sync")
 const TRAY_MUTEX: &str = r"Local\bdfs-tray-single";
 // 菜单项 id(muda 的 MenuId 直接与 &str 比较)
-const ID_OPEN: &str = "open-folder";
-const ID_TOGGLE: &str = "toggle-sync";
+const ID_OPEN_BAIDU: &str = "open-baidu";
+const ID_OPEN_WOPAN: &str = "open-wopan";
+const ID_TOGGLE_BAIDU: &str = "toggle-baidu";
+const ID_TOGGLE_WOPAN: &str = "toggle-wopan";
 const ID_AUTOSTART: &str = "autostart";
 const ID_CONFIG: &str = "settings";
 const ID_PROGRESS: &str = "progress";
 const ID_QUIT: &str = "quit";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
-/// 状态轮询间隔:子进程退出/外部同步出现,2s 内反映到菜单文案
+/// 状态轮询间隔:子进程退出/外部同步出现/新登录的盘,2s 内反映出来
 const POLL: Duration = Duration::from_secs(2);
+/// 子进程活满这个时长才算"起得来",短于此退出视为秒退(park,防崩溃循环)
+const MIN_UPTIME: Duration = Duration::from_secs(60);
 
-/// 同步子进程状态
+/// 单个同步子进程的状态
 enum SyncState {
     Stopped,
     /// 我们拉起的隐藏子进程(生命周期归我们管)
@@ -42,59 +58,86 @@ enum SyncState {
     External,
 }
 
+/// 一个网盘一个槽:托盘对每个网盘独立开/停/显示
+struct SyncSlot {
+    kind: PanKind,
+    state: SyncState,
+    /// 用户手动停过(或秒退保护)后不再自动拉起;菜单「启动」解除
+    parked: bool,
+    /// 上次拉起时刻(秒退判定用)
+    started_at: Instant,
+    /// 同步根(打开文件夹用;设置变更重启时刷新)
+    sync_root: PathBuf,
+}
+
+impl SyncSlot {
+    fn running(&self) -> bool {
+        !matches!(self.state, SyncState::Stopped)
+    }
+}
+
 /// 托盘入口:单实例 → 建 UI(还在控制台上,报错可见)→ 脱离控制台 →
-/// 自动带起同步 → 消息循环。次序承重,别调换。
+/// 把已登录的网盘全部自动挂上 → 消息循环。次序承重,别调换。
 ///
-/// `quiet = false`(手点/双击桌面图标):开一个资源管理器窗口到同步根——
-/// OneDrive 式语义,双击桌面图标永远"打开网盘";托盘已在跑也一样。
+/// `quiet = false`(手点/双击桌面图标):给每个**已登录**的网盘开一个资源
+/// 管理器窗口——OneDrive 式语义,双击桌面图标永远"打开网盘"。
 /// `quiet = true`(登录自启):只起托盘,别每次登录都弹文件夹。
-pub(crate) fn run(kind: PanKind, quiet: bool) -> anyhow::Result<()> {
-    let sync_root = super::resolve_sync_root(&Config::load().settings_for(kind).sync_root);
+pub(crate) fn run(quiet: bool) -> anyhow::Result<()> {
     let first = claim_tray_instance()?;
+    let cfg = Config::load();
+    let slots: Vec<SyncSlot> = PanKind::all()
+        .into_iter()
+        .map(|k| {
+            let st = cfg.settings_for(k);
+            SyncSlot {
+                kind: k,
+                state: SyncState::Stopped,
+                parked: false,
+                started_at: Instant::now(),
+                sync_root: super::resolve_sync_root(&st.sync_root),
+            }
+        })
+        .collect();
     if !quiet {
-        // explorer 即使成功也常返回 1,忽略状态
-        let _ = Command::new("explorer").arg(&sync_root).spawn();
+        // 只开已登录的盘(没凭据的盘同步根都还没注册,开出来是空目录没意义)
+        for s in &slots {
+            if crate::menu::creds_saved(s.kind) {
+                // explorer 即使成功也常返回 1,忽略状态
+                let _ = Command::new("explorer").arg(&s.sync_root).spawn();
+            }
+        }
     }
     if !first {
         // 已有托盘:开完文件夹就退(这就是"双击打不开"的正解——不是失败)
         return Ok(());
     }
-    let ui = TrayUi::build(kind)?;
-    println!("bdfs 托盘已启动({}),右键图标操作,退出用托盘菜单。", kind.label());
-    println!("同步日志:%APPDATA%\\baidupan-fuse\\sync-{}.log", kind.id());
+    let ui = TrayUi::build()?;
+    println!("bdfs 托盘已启动,右键图标操作,退出用托盘菜单。");
+    println!("已登录的网盘会自动开始同步;日志:%APPDATA%\\baidupan-fuse\\sync-<网盘>.log");
     use std::io::Write;
     let _ = std::io::stdout().flush();
     // 从这行起本进程不能再 println(见模块注释)
     unsafe { windows_sys::Win32::System::Console::FreeConsole() };
 
     let mut app = TrayApp {
-        kind,
-        state: SyncState::Stopped,
+        slots,
         ui,
-        sync_root,
         settings_fp: settings_fingerprint(),
     };
-    if sync_running(kind) {
-        app.state = SyncState::External;
-    } else {
-        app.start_sync();
-    }
+    app.adopt_or_start_all();
     app.paint_status();
     app.message_loop();
-    app.stop_ours_graceful();
+    app.stop_all_ours();
     Ok(())
 }
 
 // ---------- 托盘应用 ----------
 
 struct TrayApp {
-    /// 托盘管理的网盘(子进程 --backend、互斥/事件名、菜单文案都用它)
-    kind: PanKind,
-    state: SyncState,
+    /// 每个网盘一个槽(双盘同挂)
+    slots: Vec<SyncSlot>,
     ui: TrayUi,
-    /// 同步根(打开文件夹用;设置变更重启子进程时刷新)
-    sync_root: PathBuf,
-    /// 子进程拉起时的 settings.json 指纹(轮询对比发现变更就重启它)
+    /// 子进程拉起时的 settings.json 指纹(轮询对比发现变更就全部重启)
     settings_fp: u64,
 }
 
@@ -117,12 +160,11 @@ impl TrayApp {
                 }
             }
             while let Ok(ev) = tray_icon::menu::MenuEvent::receiver().try_recv() {
-                if ev.id == ID_OPEN {
-                    self.open_folder();
-                } else if ev.id == ID_TOGGLE {
-                    match self.state {
-                        SyncState::Stopped => self.start_sync(),
-                        _ => self.stop_clicked(),
+                if let Some(kind) = kind_of(&ev.id.0) {
+                    if ev.id.0.starts_with("open-") {
+                        self.open_folder(kind);
+                    } else {
+                        self.toggle(kind);
                     }
                     self.paint_status();
                 } else if ev.id == ID_AUTOSTART {
@@ -143,30 +185,24 @@ impl TrayApp {
                         .set_checked(crate::menu::autostart_exists());
                 } else if ev.id == ID_CONFIG {
                     // 设置是 GUI 窗口,别带控制台(否则会闪一个黑框)
-                    spawn_sub(self.kind, "config", false);
+                    spawn_sub("config", false);
                 } else if ev.id == ID_PROGRESS {
-                    spawn_sub(self.kind, "progress", true);
+                    spawn_sub("progress", true);
                 } else if ev.id == ID_QUIT {
-                    self.stop_ours_graceful();
+                    self.stop_all_ours();
                     break 'outer;
                 }
             }
             if last_poll.elapsed() >= POLL {
-                self.refresh_status();
+                self.refresh_all();
+                // 守护语义:停着的盘只要"已登录且没 park"就(重新)拉起——
+                // 覆盖两件事:设置窗口刚登录的新盘;活满 MIN_UPTIME 后退出的老进程
+                self.start_eligible();
                 // 设置文件变了 → 优雅重启子进程吃新配置(设置窗口保存后自动生效;
                 // 只管自己拉起的,外部同步让主人自己重启)
-                if matches!(self.state, SyncState::Ours(_)) {
-                    let fp = settings_fingerprint();
-                    if fp != self.settings_fp {
-                        tray_log("settings.json 变更,重启同步子进程");
-                        self.stop_clicked();
-                        // 同步根可能也被改了(打开文件夹用的新路径)
-                        self.sync_root = super::resolve_sync_root(
-                            &Config::load().settings_for(self.kind).sync_root,
-                        );
-                        self.start_sync();
-                        self.paint_status();
-                    }
+                if self.settings_fp != settings_fingerprint() {
+                    tray_log("settings.json 变更,重启同步子进程");
+                    self.restart_all_for_settings();
                 }
                 last_poll = Instant::now();
             }
@@ -174,43 +210,119 @@ impl TrayApp {
         }
     }
 
-    /// 起同步子进程(隐藏窗口,stdout/stderr 进 sync-<网盘>.log)
-    fn start_sync(&mut self) {
-        if !matches!(self.state, SyncState::Stopped) {
+    /// 启动时的接管/拉起:外部已跑的显示 External,其余已登录的拉自己的
+    fn adopt_or_start_all(&mut self) {
+        for i in 0..self.slots.len() {
+            if sync_running(self.slots[i].kind) {
+                self.slots[i].state = SyncState::External;
+            }
+        }
+        self.start_eligible();
+    }
+
+    /// 把所有"已登录且未 park 且停着"的盘拉起来(自动同挂的核心)
+    fn start_eligible(&mut self) {
+        for i in 0..self.slots.len() {
+            let eligible = !self.slots[i].parked
+                && matches!(self.slots[i].state, SyncState::Stopped)
+                && crate::menu::creds_saved(self.slots[i].kind);
+            if eligible {
+                self.start_slot(i);
+            }
+        }
+    }
+
+    /// 拉一个槽的同步子进程(隐藏窗口,stdout/stderr 进 sync-<网盘>.log)
+    fn start_slot(&mut self, i: usize) {
+        if !matches!(self.slots[i].state, SyncState::Stopped) {
             return;
         }
-        match spawn_sync(self.kind) {
+        match spawn_sync(self.slots[i].kind) {
             Ok(c) => {
-                self.state = SyncState::Ours(c);
-                // 子进程自己读设置,指纹按"它即将读到的"为准
-                self.settings_fp = settings_fingerprint();
+                let s = &mut self.slots[i];
+                s.state = SyncState::Ours(c);
+                s.started_at = Instant::now();
+                s.parked = false;
             }
             Err(e) => tray_log(&format!("起同步子进程失败:{e}")),
         }
     }
 
-    /// 菜单"停止":命名事件谁家的同步都停;自己的子进程等它退完
-    fn stop_clicked(&mut self) {
-        super::stop(self.kind);
-        if matches!(self.state, SyncState::Ours(_)) {
-            self.wait_ours();
+    /// 每槽状态机:子进程退出/外部同步出现或消失。秒退(<MIN_UPTIME)park 住
+    fn refresh_all(&mut self) {
+        for i in 0..self.slots.len() {
+            // 先算迁移再赋值(避免持有 state 可变借用的同时改 state)
+            let (to_stopped, died_fast) = match &mut self.slots[i].state {
+                SyncState::Ours(c) => {
+                    let exited = c.try_wait().ok().flatten().is_some();
+                    (exited, exited && self.slots[i].started_at.elapsed() < MIN_UPTIME)
+                }
+                SyncState::External => (!sync_running(self.slots[i].kind), false),
+                SyncState::Stopped => (false, false),
+            };
+            if to_stopped {
+                if died_fast {
+                    self.slots[i].parked = true;
+                    tray_log(&format!(
+                        "{}同步子进程启动后很快退出,暂停自动拉起(菜单可手动启动,通常要重新登录)",
+                        self.slots[i].kind.label()
+                    ));
+                }
+                self.slots[i].state = SyncState::Stopped;
+            } else if matches!(self.slots[i].state, SyncState::Stopped)
+                && sync_running(self.slots[i].kind)
+            {
+                self.slots[i].state = SyncState::External;
+            }
         }
-        // External 的进程收到事件后自退,refresh_status 看到互斥消失再翻文案
+    }
+
+    /// 菜单"停止/启动"二合一:运行中就停(park),停着就拉(解除 park)
+    fn toggle(&mut self, kind: PanKind) {
+        let Some(i) = self.slots.iter().position(|s| s.kind == kind) else {
+            return;
+        };
+        if self.slots[i].running() {
+            super::stop(kind);
+            self.wait_ours(i);
+            self.slots[i].parked = true; // 用户点的停止:别下个轮询又自己拉起来
+        } else {
+            self.start_slot(i); // start_slot 里清 parked
+        }
+    }
+
+    /// 设置变更:优雅重启所有自己拉起的子进程 + 刷新全部同步根,再按规则拉起
+    fn restart_all_for_settings(&mut self) {
+        for i in 0..self.slots.len() {
+            if matches!(self.slots[i].state, SyncState::Ours(_)) {
+                super::stop(self.slots[i].kind);
+                self.wait_ours(i);
+            }
+        }
+        let cfg = Config::load();
+        for s in &mut self.slots {
+            s.sync_root = super::resolve_sync_root(&cfg.settings_for(s.kind).sync_root);
+        }
+        self.start_eligible(); // 手动停过的(parked)保持停
+        self.settings_fp = settings_fingerprint();
+        self.paint_status();
     }
 
     /// 退出路径:只停自己拉起的子进程(外部起的 sync 不归托盘管)
-    fn stop_ours_graceful(&mut self) {
-        if matches!(self.state, SyncState::Ours(_)) {
-            super::stop(self.kind);
-            self.wait_ours();
+    fn stop_all_ours(&mut self) {
+        for i in 0..self.slots.len() {
+            if matches!(self.slots[i].state, SyncState::Ours(_)) {
+                super::stop(self.slots[i].kind);
+                self.wait_ours(i);
+            }
         }
     }
 
-    /// 等自己的子进程退(200ms 步进 ≤5s,超时 kill+wait——Child drop
+    /// 等第 i 个槽的子进程退(200ms 步进 ≤5s,超时 kill+wait——Child drop
     /// 既不杀也不收尸,必须显式 reap 防僵尸)
-    fn wait_ours(&mut self) {
+    fn wait_ours(&mut self, i: usize) {
         let SyncState::Ours(mut c) =
-            std::mem::replace(&mut self.state, SyncState::Stopped)
+            std::mem::replace(&mut self.slots[i].state, SyncState::Stopped)
         else {
             return;
         };
@@ -230,42 +342,46 @@ impl TrayApp {
         }
     }
 
-    /// 2s 一拍的状态机:子进程退出/外部同步出现或消失 → 刷新菜单文案
-    fn refresh_status(&mut self) {
-        // 先算迁移再赋值(避免持有 state 可变借用的同时改 state)
-        let to_stopped = match &mut self.state {
-            SyncState::Ours(c) => c.try_wait().ok().flatten().is_some(),
-            SyncState::External => !sync_running(self.kind),
-            SyncState::Stopped => false,
-        };
-        if to_stopped {
-            self.state = SyncState::Stopped;
-        } else if matches!(self.state, SyncState::Stopped) && sync_running(self.kind) {
-            self.state = SyncState::External;
-        }
-        self.paint_status();
-    }
-
-    /// 把状态刷到菜单项文案 + 托盘 tooltip
+    /// 把状态刷到各盘菜单项文案 + 托盘 tooltip
     fn paint_status(&self) {
-        let running = !matches!(self.state, SyncState::Stopped);
-        let text = if running {
-            "同步:运行中(点击停止)"
-        } else {
-            "同步:已停止(点击启动)"
-        };
-        let _ = self.ui.toggle.set_text(text);
+        for s in &self.slots {
+            let text = if s.running() {
+                format!("{}同步:运行中(点击停止)", s.kind.label())
+            } else {
+                format!("{}同步:已停止(点击启动)", s.kind.label())
+            };
+            let _ = self.ui.set_toggle(s.kind, &text);
+        }
         let tip = format!(
-            "bdfs {}同步:{}",
-            self.kind.label(),
-            if running { "运行中" } else { "已停止" }
+            "bdfs:{}",
+            self.slots
+                .iter()
+                .map(|s| format!(
+                    "{} {}",
+                    s.kind.label(),
+                    if s.running() { "运行中" } else { "已停止" }
+                ))
+                .collect::<Vec<_>>()
+                .join(" · ")
         );
         let _ = self.ui.tray.set_tooltip(Some(&tip));
     }
 
-    fn open_folder(&self) {
+    fn open_folder(&self, kind: PanKind) {
+        let Some(s) = self.slots.iter().find(|s| s.kind == kind) else {
+            return;
+        };
         // explorer 即使成功也常返回 1,忽略状态
-        let _ = Command::new("explorer").arg(&self.sync_root).spawn();
+        let _ = Command::new("explorer").arg(&s.sync_root).spawn();
+    }
+}
+
+/// 菜单项 id → 网盘(open-* / toggle-* 两组)
+fn kind_of(id: &str) -> Option<PanKind> {
+    match id {
+        ID_OPEN_BAIDU | ID_TOGGLE_BAIDU => Some(PanKind::Baidu),
+        ID_OPEN_WOPAN | ID_TOGGLE_WOPAN => Some(PanKind::Wopan),
+        _ => None,
     }
 }
 
@@ -274,22 +390,37 @@ impl TrayApp {
 /// 托盘图标 + 需要动态更新的菜单项句柄(其余项建完由 Menu 保活)
 struct TrayUi {
     tray: tray_icon::TrayIcon,
-    /// 开关同步项(文案随状态变)
-    toggle: tray_icon::menu::MenuItem,
+    /// 各盘开关项(文案随状态变)
+    toggle_baidu: tray_icon::menu::MenuItem,
+    toggle_wopan: tray_icon::menu::MenuItem,
     /// 自启勾选项
     autostart: tray_icon::menu::CheckMenuItem,
 }
 
 impl TrayUi {
-    fn build(kind: PanKind) -> anyhow::Result<Self> {
+    fn set_toggle(&self, kind: PanKind, text: &str) {
+        match kind {
+            PanKind::Baidu => self.toggle_baidu.set_text(text),
+            PanKind::Wopan => self.toggle_wopan.set_text(text),
+        }
+    }
+
+    fn build() -> anyhow::Result<Self> {
         use tray_icon::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
-        let open = MenuItem::with_id(
-            ID_OPEN,
-            format!("打开「{}」文件夹", kind.label()),
+        let open_baidu = MenuItem::with_id(ID_OPEN_BAIDU, "打开「百度网盘」文件夹", true, None);
+        let open_wopan = MenuItem::with_id(ID_OPEN_WOPAN, "打开「联通云盘」文件夹", true, None);
+        let toggle_baidu = MenuItem::with_id(
+            ID_TOGGLE_BAIDU,
+            "百度网盘同步:已停止(点击启动)",
             true,
             None,
         );
-        let toggle = MenuItem::with_id(ID_TOGGLE, "同步:已停止(点击启动)", true, None);
+        let toggle_wopan = MenuItem::with_id(
+            ID_TOGGLE_WOPAN,
+            "联通云盘同步:已停止(点击启动)",
+            true,
+            None,
+        );
         let autostart = CheckMenuItem::with_id(
             ID_AUTOSTART,
             "开机自动同步(托盘)",
@@ -302,8 +433,11 @@ impl TrayUi {
         let quit = MenuItem::with_id(ID_QUIT, "退出", true, None);
 
         let menu = Menu::new();
-        menu.append(&open)
-            .and_then(|_| menu.append(&toggle))
+        menu.append(&open_baidu)
+            .and_then(|_| menu.append(&open_wopan))
+            .and_then(|_| menu.append(&PredefinedMenuItem::separator()))
+            .and_then(|_| menu.append(&toggle_baidu))
+            .and_then(|_| menu.append(&toggle_wopan))
             .and_then(|_| menu.append(&PredefinedMenuItem::separator()))
             .and_then(|_| menu.append(&autostart))
             .and_then(|_| menu.append(&config))
@@ -322,7 +456,8 @@ impl TrayUi {
             .map_err(|e| anyhow!("建托盘图标失败:{e}"))?;
         Ok(Self {
             tray,
-            toggle,
+            toggle_baidu,
+            toggle_wopan,
             autostart,
         })
     }
@@ -358,7 +493,7 @@ fn build_icon() -> tray_icon::Icon {
 
 /// 起隐藏同步子进程:`--backend <网盘> sync`(子进程自己读设置,托盘改设置后
 /// 重启即生效);stdout/stderr 截断写 sync-<网盘>.log(每次启动翻新)。
-/// 与外部 sync 撞车 → 子进程撞单实例互斥退 1,refresh_status 自愈成 External
+/// 与外部 sync 撞车 → 子进程撞单实例互斥退 1,refresh 自愈成 External
 fn spawn_sync(kind: PanKind) -> std::io::Result<Child> {
     use std::os::windows::process::CommandExt;
     let dir = pan::config_dir();
@@ -380,8 +515,8 @@ fn spawn_sync(kind: PanKind) -> std::io::Result<Child> {
 }
 
 /// 托盘拉子命令:设置是 GUI 窗口(不带控制台,免闪黑框);进度仍是控制台窗口。
-/// 带上 --backend:进度/设置都对着托盘正在管的那个网盘
-fn spawn_sub(kind: PanKind, sub: &str, console: bool) {
+/// 不带 --backend:设置窗口管所有盘,进度不指定盘时显示全部
+fn spawn_sub(sub: &str, console: bool) {
     use std::os::windows::process::CommandExt;
     let flags = if console {
         CREATE_NEW_CONSOLE
@@ -389,8 +524,6 @@ fn spawn_sub(kind: PanKind, sub: &str, console: bool) {
         CREATE_NO_WINDOW
     };
     let r = Command::new(std::env::current_exe().unwrap_or_default())
-        .arg("--backend")
-        .arg(kind.id())
         .arg(sub)
         .creation_flags(flags)
         .spawn();

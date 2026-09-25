@@ -268,6 +268,16 @@ pub(crate) fn progress_view(kind: PanKind) {
     }
 }
 
+/// 所有网盘的进度各打一段(托盘「传输进度…」不指定盘时用)
+#[cfg(windows)]
+pub(crate) fn progress_view_all() {
+    for k in PanKind::all() {
+        println!("──── {} ────", k.label());
+        progress_view(k);
+        println!();
+    }
+}
+
 /// 读一行输入(去空白),None = EOF(Ctrl-D)。默认值非空时显示 [默认]
 pub(crate) fn ask_default(prompt: &str, default: Option<&str>) -> Option<String> {
     let def = default.filter(|d| !d.is_empty());

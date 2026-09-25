@@ -629,6 +629,14 @@ fn entry_type(e: &Value) -> Option<bool> {
     }
 }
 
+/// 根目录会混进官方 App 专用的系统文件夹(来自:微信备份 / 来自:相册备份 /
+/// 通信账单):形态是 dirName/dirType + icon + "系统文件夹不可选",**没有 id**,
+/// GetUserFileList 按目录 id 工作,列不了它们的内容——识别出来静默跳过。
+/// 判据取"有 dirName 且没有常规条目的 type 字段",保守不误伤
+fn is_system_dir(e: &Value) -> bool {
+    e.get("dirName").is_some() && e.get("type").is_none()
+}
+
 /// 列表条目 → NetFile(path 由调用方拼)
 fn netfile_from_entry(e: &Value, dir: &str) -> Option<NetFile> {
     let id = e.get("id").and_then(|v| v.as_str())?.to_string();
@@ -682,6 +690,16 @@ impl PanClient for WopanClient {
         let entries = self.list_entries(&dir_id)?;
         let mut out = Vec::with_capacity(entries.len());
         for e in &entries {
+            // 系统文件夹(微信/相册备份、通信账单:dirName/dirType 形态、无 id、
+            // note"系统文件夹不可选")是官方 App 专用视图,协议里列不了内容,
+            // 静默跳过(见 is_system_dir 注释)
+            if is_system_dir(e) {
+                tracing::debug!(
+                    "跳过系统文件夹 {}(App 专用视图,无可列内容)",
+                    e.get("dirName").and_then(|v| v.as_str()).unwrap_or("?")
+                );
+                continue;
+            }
             match netfile_from_entry(e, &norm) {
                 Some(f) => {
                     if f.is_dir {
@@ -690,11 +708,8 @@ impl PanClient for WopanClient {
                     out.push(f);
                 }
                 None => {
-                    tracing::warn!(
-                        "跳过未知类型条目 {}(type={:?},wopan 新增了条目形态?)",
-                        e.get("name").and_then(|v| v.as_str()).unwrap_or("?"),
-                        e.get("type")
-                    );
+                    // 逆向协议:未知形态的条目把原始 JSON 带上现场,方便补齐解析
+                    tracing::warn!("跳过未知类型条目 {e}");
                 }
             }
         }
@@ -1016,5 +1031,17 @@ mod tests {
         let d = json!({ "id": "d1", "name": "dir", "type": "0" });
         assert!(netfile_from_entry(&d, "/").unwrap().is_dir);
         assert!(netfile_from_entry(&json!({ "id": "x", "name": "?", "type": "7" }), "/").is_none());
+    }
+
+    #[test]
+    fn 系统文件夹识别() {
+        // 实测根目录混进的官方 App 专用视图(dirName 形态、无 id、无 type)
+        let sys = json!({
+            "dirName": "来自：微信备份", "dirType": "3",
+            "icon": "https://panservice.mail.wo.cn/x.png", "note": "系统文件夹不可选"
+        });
+        assert!(is_system_dir(&sys));
+        // 常规条目(有 type)不算;有 dirName 但也有 type 的保守放过
+        assert!(!is_system_dir(&json!({ "id": "1", "name": "a", "type": "0" })));
     }
 }
