@@ -1,12 +1,14 @@
 //! 平台无关内核:FUSE 层(unix)与 Windows 按需同步层(win/)共用的
-//! 路径工具、TTL 缓存、共享客户端(锁粒度可控)、带重试下载、三段式上传编排。
+//! 路径工具、TTL 缓存、共享客户端(锁粒度可控)、带重试下载、上传编排。
 //!
 //! 从 fs.rs 抽取,原则:这层不出现任何平台专属类型/导入,
 //! fuser 概念(inode/Reply*)和 cldapi 概念(placeholder/pin)都不进这里。
+//! 多网盘之后这层也只认 pan::{NetFile, PanClient, PanError}——
+//! 是百度还是联通,由后端实现自己消化。
 
-use crate::baidu::{self, upload_slice_size, BaiduClient, NetFile};
+use crate::pan::{NetFile, PanClient, PanError, PanKind};
 use crate::progress::Progress;
-use anyhow::{bail, Result};
+use anyhow::Result;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -35,16 +37,22 @@ pub fn parent_of(path: &str) -> String {
     }
 }
 
+/// 目录路径规范化:以 / 开头、去掉末尾 /(根保留 "/")。
+/// 后端拿它做 path→id 映射(wopan 的目录 id 缓存靠规范 key)
+pub fn normalize_dir(dir: &str) -> String {
+    let mut d = dir.trim_end_matches('/').to_string();
+    if !d.starts_with('/') {
+        d = format!("/{d}");
+    }
+    if d.is_empty() {
+        d = "/".to_string();
+    }
+    d
+}
+
 /// 规范化远端根:必须以 / 开头,去掉末尾 /(根目录保留 "/")
 pub fn normalize_root(root: &str) -> String {
-    let mut r = root.trim_end_matches('/').to_string();
-    if !r.starts_with('/') {
-        r = format!("/{r}");
-    }
-    if r.is_empty() {
-        r = "/".to_string();
-    }
-    r
+    normalize_dir(root)
 }
 
 /// 本地同步根下的路径 → 远端绝对路径(相对部分同构挂在 root 下)。
@@ -139,11 +147,12 @@ impl DirCache {
     }
 }
 
-/// 下载直链缓存(带 TTL)。dlink 官方 8h 有效,保守 30 分钟;
-/// 实测顺序复用同一 dlink 没问题,之前的 403 是并发波浪触发的
+/// 下载直链缓存(带 TTL)。百度 dlink 官方 8h 有效,保守 30 分钟;
+/// wopan 时效不明(默认 600s)。实测顺序复用同一 dlink 没问题,
+/// 403(LinkExpired)时弃缓存换新链
 pub struct DLinkCache {
     ttl: Duration,
-    inner: Mutex<HashMap<u64, (String, Instant)>>,
+    inner: Mutex<HashMap<String, (String, Instant)>>,
 }
 
 impl DLinkCache {
@@ -155,22 +164,25 @@ impl DLinkCache {
     }
 
     /// 过期或没有都返回 None(重新获取的决定在调用方,配合 403 重试)
-    pub fn get(&self, fs_id: u64) -> Option<String> {
+    pub fn get(&self, id: &str) -> Option<String> {
         let m = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        m.get(&fs_id)
+        m.get(id)
             .filter(|(_, at)| at.elapsed() < self.ttl)
             .map(|(d, _)| d.clone())
     }
 
-    pub fn put(&self, fs_id: u64, dlink: String) {
+    pub fn put(&self, id: &str, dlink: String) {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(fs_id, (dlink, Instant::now()));
+            .insert(id.to_string(), (dlink, Instant::now()));
     }
 
-    pub fn remove(&self, fs_id: u64) {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).remove(&fs_id);
+    pub fn remove(&self, id: &str) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
     }
 }
 
@@ -178,31 +190,37 @@ impl DLinkCache {
 
 /// 并发安全的客户端包装。cldapi 回调在 OS 线程池并发进来(FUSE 是单线程
 /// 分发,不受影响):元数据/变更操作走短临界区 with();下载先在锁内拿
-/// download_handle() 快照,放锁后再传输——网络传输不占客户端锁。
+/// reader() 快照(pan::PanReader),放锁后再传输——网络传输不占客户端锁。
 pub struct SharedClient {
-    inner: Mutex<BaiduClient>,
+    inner: Mutex<Box<dyn PanClient>>,
 }
 
 impl SharedClient {
-    pub fn new(c: BaiduClient) -> Self {
+    pub fn new(c: Box<dyn PanClient>) -> Self {
         Self {
             inner: Mutex::new(c),
         }
     }
 
-    /// 短临界区操作(token 自愈/刷新都在锁内安全)
-    pub fn with<R>(&self, f: impl FnOnce(&mut BaiduClient) -> R) -> R {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        f(&mut g)
+    /// 后端种类(暂存/进度文件名用;unix 的 fs.rs 在用,windows 下没人调)
+    #[cfg_attr(windows, allow(dead_code))]
+    pub fn kind(&self) -> PanKind {
+        self.with(|c| c.kind())
     }
 
-    /// 统一的带重试拉取:403(dlink 失效/被限)时弃缓存换新链再来,
-    /// 最多 2 次,带递增退避。path/kind 只用于进度展示。
-    /// 传输全程不持客户端锁
+    /// 短临界区操作(token 自愈/刷新都在锁内安全)
+    pub fn with<R>(&self, f: impl FnOnce(&mut dyn PanClient) -> R) -> R {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        f(g.as_mut())
+    }
+
+    /// 统一的带重试拉取:直链 403(PanError::LinkExpired,dlink 失效/被限)
+    /// 时弃缓存换新链再来,最多 2 次,带递增退避。
+    /// path/kind 只用于进度展示。传输全程不持客户端锁
     pub fn fetch_range(
         &self,
         dlinks: &DLinkCache,
-        fs_id: u64,
+        f: &NetFile,
         path: &str,
         kind: &str,
         off: u64,
@@ -212,24 +230,25 @@ impl SharedClient {
     ) -> Result<Vec<u8>> {
         let mut attempt = 0u32;
         loop {
-            let dlink = match dlinks.get(fs_id) {
+            let dlink = match dlinks.get(&f.id) {
                 Some(d) => d,
                 None => {
-                    let d = self.with(|c| c.get_dlink(fs_id))?;
-                    dlinks.put(fs_id, d.clone());
+                    let d = self.with(|c| c.get_dlink(f))?;
+                    dlinks.put(&f.id, d.clone());
                     d
                 }
             };
-            let (http, token) = self.with(|c| c.download_handle());
+            // 锁内只做快照(dlink + reader),传输放锁外
+            let reader = self.with(|c| c.reader());
             let id = prog.begin(path, kind, off, len);
-            let r = baidu::read_range_with(&http, &token, &dlink, off, len, parallel, prog, id);
+            let r = reader.read_range(&dlink, off, len, parallel, prog, id);
             prog.end(id, r.is_ok());
             match r {
                 Ok(d) => return Ok(d),
-                Err(e) if attempt < 2 && baidu::is_forbidden(&e) => {
+                Err(e) if attempt < 2 && is_pan_err(&e, |pe| matches!(pe, PanError::LinkExpired)) => {
                     attempt += 1;
                     // 403 多半意味着这条 dlink 已被限/失效,弃缓存下次换新链
-                    dlinks.remove(fs_id);
+                    dlinks.remove(&f.id);
                     tracing::warn!("下载 403,弃 dlink 缓存换新链重试(第 {attempt} 次)");
                     std::thread::sleep(Duration::from_millis(300 * attempt as u64));
                 }
@@ -239,53 +258,28 @@ impl SharedClient {
     }
 }
 
-// ---------- 三段式上传编排 ----------
+/// 错误里能不能挖出 PanError 且满足谓词(各层判定"不存在/被拒/限流"用)
+pub fn is_pan_err(e: &anyhow::Error, pred: impl FnOnce(&PanError) -> bool) -> bool {
+    e.downcast_ref::<PanError>().map(pred).unwrap_or(false)
+}
 
-/// 把一个本地文件三段式传回网盘(precreate → superfile2 分片 → create)。
+// ---------- 上传编排 ----------
+
+/// 把一个本地文件整文件传回网盘(后端自行分段:百度 precreate 三段式+秒传,
+/// wopan 8MB 分片直传,见 pan::PanClient::upload)。
 /// 读文件用可移植的 seek+read,unix/Windows 通用。
-/// 返回新 fs_id;秒传(precreate 命中网盘已有内容)拿不到 fs_id,返回 None。
-/// 空 block_list=[] 会被 precreate 拒(errno=2)——用 [空串md5] 当唯一分片,
-/// 实测 precreate 直接回 need=[] 免传,create 收尾。
+/// 返回远端新条目;秒传拿不到标识时 id 为空串,由调用方按路径回查
 pub fn upload_local_file(
     client: &SharedClient,
     prog: &Progress,
     local: &Path,
     remote: &str,
     size: u64,
-) -> Result<Option<u64>> {
-    // 分片规则:4MB 起步,>4GB 自动放大,保证 ≤1024 片(官方上限)
-    let slice = upload_slice_size(size);
-    let nblocks = size.div_ceil(slice);
+) -> Result<NetFile> {
     let mut f = std::fs::File::open(local)?;
-    let mut buf = vec![0u8; slice as usize];
-    let mut md5s: Vec<String> = Vec::with_capacity(nblocks as usize);
-    if nblocks == 0 {
-        md5s.push(format!("{:x}", md5::compute(&[])));
-    }
-    for i in 0..nblocks {
-        let want = slice.min(size - i * slice) as usize;
-        read_exact_at(&mut f, &mut buf[..want], i * slice)?;
-        md5s.push(format!("{:x}", md5::compute(&buf[..want])));
-    }
-
-    let new_id = match client.with(|c| c.precreate(remote, size, &md5s))? {
-        None => None, // 秒传
-        Some((uploadid, need)) => {
-            for seq in need {
-                if seq >= nblocks {
-                    bail!("precreate 要分片#{seq},本地只有 {nblocks} 片");
-                }
-                let off = seq * slice;
-                let want = slice.min(size - off) as usize;
-                let mut data = vec![0u8; want];
-                read_exact_at(&mut f, &mut data, off)?;
-                client.with(|c| c.upload_slice(&uploadid, remote, seq, &data, prog))?;
-            }
-            Some(client.with(|c| c.create_file(remote, size, &uploadid, &md5s))?)
-        }
-    };
-    tracing::info!("上传完成:{remote}({size} 字节,{nblocks} 片)");
-    Ok(new_id)
+    let nf = client.with(|c| c.upload(remote, &mut f, size, prog))?;
+    tracing::info!("上传完成:{remote}({size} 字节)");
+    Ok(nf)
 }
 
 /// 便携的定位读(等价 unix FileExt::read_exact_at;std 无跨平台版本)
@@ -317,6 +311,13 @@ mod tests {
         assert_eq!(normalize_root(""), "/");
         assert_eq!(normalize_root("apps/x"), "/apps/x");
         assert_eq!(normalize_root("/apps/x/"), "/apps/x");
+    }
+
+    #[test]
+    fn 目录规范化() {
+        assert_eq!(normalize_dir("apps/x/"), "/apps/x");
+        assert_eq!(normalize_dir(""), "/");
+        assert_eq!(normalize_dir("/a//"), "/a"); // 尾部多个 / 全剥(规范 key),中间不动
     }
 
     #[test]

@@ -1,7 +1,10 @@
 //! bdfs 交互控制台(平台共享骨架):不带子命令直接运行时进入。
 //! 定位是"新机器上手"——按菜单提示完成登录、挂载/同步、开机自启;
-//! 脚本化/自动化场景请继续用子命令(bdfs login / mount / sync / info / ls)。
-//! 菜单 3~7 按平台分派:unix.rs(FUSE 挂载 + systemd)/ windows.rs(按需同步 + 注册表自启)。
+//! 脚本化/自动化场景请继续用子命令(bdfs --backend <网盘> login / mount / sync …)。
+//!
+//! 多网盘:控制台永远操作"当前网盘"(设置里的 backend),
+//! 「1. 切换网盘」换目标;各网盘的登录方式/凭据文件/挂载点/服务名互相独立。
+//! 菜单 4-8 按平台分派:unix.rs(FUSE 挂载 + systemd)/ windows.rs(按需同步 + 注册表自启)。
 
 #[cfg(unix)]
 mod unix;
@@ -13,37 +16,45 @@ use unix as platform;
 #[cfg(windows)]
 use windows as platform;
 
-use crate::baidu;
-use crate::settings::Settings;
+use crate::pan::{self, PanKind};
+use crate::settings::Config;
 use anyhow::Result;
 use std::io::{self, Write};
 
 pub fn run() -> Result<()> {
-    println!("bdfs 控制台(脚本化请用子命令:bdfs login / mount / sync / info / ls …)");
+    println!("bdfs 控制台(脚本化请用子命令:bdfs --backend <网盘> login / mount / sync / info / ls …)");
+    // unix:已登录未挂载时自动后台挂载;windows:托盘才是日常入口,这里不动
+    #[cfg(unix)]
+    platform::startup();
     loop {
-        let st = Settings::load();
+        let cfg = Config::load();
+        let kind = cfg.current_kind();
+        let st = cfg.settings_for(kind).clone();
         println!();
         println!("════════════ bdfs ════════════");
         println!(
-            "凭据:{}  {}  自启:{}",
-            cred_state(),
-            platform::status(&st),
+            "当前网盘:{}  凭据:{}  {}  自启:{}",
+            kind.label(),
+            cred_state(kind),
+            platform::status(kind, &st),
             platform::autostart_status()
         );
         println!("──────────────────────────────");
-        println!("  1. 登录授权    填 AppKey/SecretKey,浏览器拿授权码");
-        println!("  2. 账号信息    验证登录、看容量");
+        println!("  1. 切换网盘    当前:{},可在百度网盘/联通云盘之间切换", kind.label());
+        println!("  2. 登录        {}", login_hint(kind));
+        println!("  3. 账号信息    验证登录、看容量");
         platform::print_items();
-        println!("  8. 传输进度    挂载/同步进程正在/最近的下载与上传");
+        println!("  9. 传输进度    挂载/同步进程正在/最近的下载与上传");
         println!("  0. 退出");
         let Some(choice) = ask("选择") else { break };
         match choice.as_str() {
-            "1" => login(),
-            "2" => info(),
-            "8" => progress_view(),
+            "1" => switch_pan(),
+            "2" => login(kind),
+            "3" => info(kind),
+            "9" => progress_view(kind),
             "0" => break,
-            c @ ("3" | "4" | "5" | "6" | "7") => platform::dispatch(c, &st),
-            _ => println!("没有这个选项,输数字 0-8。"),
+            c @ ("4" | "5" | "6" | "7" | "8") => platform::dispatch(c, kind, &st),
+            _ => println!("没有这个选项,输数字 0-9。"),
         }
     }
     Ok(())
@@ -51,10 +62,44 @@ pub fn run() -> Result<()> {
 
 // ---------- 共享菜单项 ----------
 
-/// 登录:先问应用凭据(回车沿用已保存的),再走 oob 授权码流程
-fn login() {
-    println!("-- 登录授权 --");
-    let saved = baidu::AppConfig::load().ok();
+/// 切换网盘:列出所有后端选一个,写进设置
+fn switch_pan() {
+    let kinds = PanKind::all();
+    for (i, k) in kinds.iter().enumerate() {
+        println!("  {}. {}", i + 1, k.label());
+    }
+    let Some(s) = ask("选择网盘") else { return };
+    let Some(k) = s.trim().parse::<usize>().ok().and_then(|i| kinds.get(i - 1)) else {
+        println!("没有这个选项。");
+        return;
+    };
+    let mut cfg = Config::load();
+    cfg.backend = k.id().into();
+    if let Err(e) = cfg.save() {
+        println!("保存失败:{e:#}");
+    }
+    println!("已切换到 {}。", k.label());
+}
+
+fn login_hint(kind: PanKind) -> &'static str {
+    match kind {
+        PanKind::Baidu => "填 AppKey/SecretKey,浏览器拿授权码",
+        PanKind::Wopan => "手机号 + 短信验证码(或手动粘贴 token)",
+    }
+}
+
+/// 登录:按当前网盘走各自流程
+fn login(kind: PanKind) {
+    match kind {
+        PanKind::Baidu => login_baidu(),
+        PanKind::Wopan => login_wopan(),
+    }
+}
+
+/// 百度:先问应用凭据(回车沿用已保存的),再走 oob 授权码流程
+fn login_baidu() {
+    println!("-- 百度网盘登录 --");
+    let saved = pan::baidu::AppConfig::load().ok();
     let Some(ak) = ask_default("AppKey", saved.as_ref().map(|c| c.app_key.as_str())) else {
         return;
     };
@@ -70,7 +115,7 @@ fn login() {
         return;
     }
     if let Err(e) = (
-        baidu::AppConfig {
+        pan::baidu::AppConfig {
             app_key: ak.clone(),
             app_secret: sk.clone(),
         }
@@ -80,37 +125,58 @@ fn login() {
         return;
     }
     println!("应用凭据已保存。开始授权:浏览器打开网址 → 同意 → 把页面上的授权码粘回来");
-    match baidu::authcode_login(&ak, &sk) {
-        Ok(_) => println!("\n登录完成。可用「2. 账号信息」验证。"),
+    match pan::baidu::authcode_login(&ak, &sk) {
+        Ok(_) => println!("\n登录完成。可用「3. 账号信息」验证。"),
         Err(e) => println!("登录失败:{e:#}"),
     }
 }
 
-/// 账号信息:uinfo + quota
-fn info() {
-    let mut c = match baidu::BaiduClient::from_config() {
+/// 联通:默认手机号+短信验证码;抓包党可以改用手动粘 token
+fn login_wopan() {
+    println!("-- 联通云盘登录 --");
+    let Some(phone) = ask_default("手机号(输 t 改用手动粘贴 token)", None) else {
+        return;
+    };
+    if phone.eq_ignore_ascii_case("t") {
+        let Some(at) = ask("accessToken(pan.wo.cn 抓包)") else { return };
+        if at.is_empty() {
+            println!("accessToken 不能为空。");
+            return;
+        }
+        let rt = ask("refreshToken(可空,没有就不能自动续期)").unwrap_or_default();
+        if let Err(e) = pan::wopan::token_login(&at, &rt) {
+            println!("保存失败:{e:#}");
+        }
+        return;
+    }
+    if let Err(e) = pan::wopan::send_sms_code(&phone) {
+        println!("发送验证码失败:{e:#}");
+        return;
+    }
+    println!("验证码已发送到 {phone}。");
+    let Some(code) = ask("输入短信验证码") else { return };
+    match pan::wopan::sms_login(&phone, &code) {
+        Ok(()) => println!("登录完成。可用「3. 账号信息」验证。"),
+        Err(e) => println!("登录失败:{e:#}(验证码错误可重试,注意别把两个 client 的密钥搞混)"),
+    }
+}
+
+/// 账号信息:统一走 trait 的 account/quota
+fn info(kind: PanKind) {
+    let mut c = match pan::client_for(kind) {
         Ok(c) => c,
         Err(e) => {
-            println!("凭据不可用({e:#}),先选「1. 登录授权」。");
+            println!("凭据不可用({e:#}),先选「2. 登录」。");
             return;
         }
     };
-    let u = match c.uinfo() {
-        Ok(u) => u,
+    match c.account() {
+        Ok(acc) => println!("{acc}"),
         Err(e) => {
             println!("查询失败:{e:#}(token 可能已失效,重新登录试试)");
             return;
         }
-    };
-    println!("百度账号:{}  网盘账号:{}", u.baidu_name, u.netdisk_name);
-    println!(
-        "会员类型:{}",
-        match u.vip_type {
-            2 => "超级会员",
-            1 => "会员",
-            _ => "普通",
-        }
-    );
+    }
     match c.quota() {
         Ok((total, used)) => println!(
             "容量:总 {:.2} GB,已用 {:.2} GB",
@@ -141,14 +207,14 @@ pub(crate) fn autostart_disable() -> anyhow::Result<()> {
     windows::autostart_disable()
 }
 
-/// 下载进度:读挂载/同步进程写的 progress.json
-pub(crate) fn progress_view() {
+/// 传输进度:读挂载/同步进程写的进度文件(按网盘区分)
+pub(crate) fn progress_view(kind: PanKind) {
     use crate::progress::ProgressFile;
-    let p = baidu::config_dir().join("progress.json");
+    let p = pan::progress_file(kind);
     let raw = match std::fs::read_to_string(&p) {
         Ok(r) => r,
         Err(_) => {
-            println!("没有进度记录(挂载/同步没在跑,或还没读过文件)。");
+            println!("没有进度记录(挂载/同步没在跑,或还没传过文件)。");
             return;
         }
     };
@@ -160,11 +226,11 @@ pub(crate) fn progress_view() {
         }
     };
     if v.running.is_empty() && v.recent.is_empty() {
-        println!("还没有下载活动。");
+        println!("还没有传输活动。");
         return;
     }
     let now = crate::progress::now_ms();
-    // 进度停更多半是挂载进程没了/卡住,提示而不是干等
+    // 进度停更多半是挂载/同步进程没了/卡住,提示而不是干等
     let stale = now.saturating_sub(v.updated_ms);
     if stale > 5000 {
         println!("(注意:进度已 {} 秒没更新,进程可能没在跑)", stale / 1000);
@@ -203,7 +269,7 @@ pub(crate) fn progress_view() {
 }
 
 /// 读一行输入(去空白),None = EOF(Ctrl-D)。默认值非空时显示 [默认]
-fn ask_default(prompt: &str, default: Option<&str>) -> Option<String> {
+pub(crate) fn ask_default(prompt: &str, default: Option<&str>) -> Option<String> {
     let def = default.filter(|d| !d.is_empty());
     match def {
         Some(d) => print!("{prompt} [{d}]: "),
@@ -222,13 +288,13 @@ fn ask_default(prompt: &str, default: Option<&str>) -> Option<String> {
     })
 }
 
-fn ask(prompt: &str) -> Option<String> {
+pub(crate) fn ask(prompt: &str) -> Option<String> {
     ask_default(prompt, None)
 }
 
 /// 读正整数,输错重问,回车保持默认(Windows 的设置走 GUI,只有 unix 问答用)
 #[cfg(unix)]
-fn ask_num(prompt: &str, default: u64) -> Option<u64> {
+pub(crate) fn ask_num(prompt: &str, default: u64) -> Option<u64> {
     loop {
         let s = ask_default(prompt, Some(&default.to_string()))?;
         if s.is_empty() {
@@ -243,12 +309,15 @@ fn ask_num(prompt: &str, default: u64) -> Option<u64> {
     }
 }
 
-/// 凭据状态:config.json + token.json 都在就算已保存(不实际调 API)
-fn cred_state() -> String {
-    let dir = baidu::config_dir();
-    if dir.join("token.json").is_file() && dir.join("config.json").is_file() {
-        "已保存".into()
-    } else {
-        "未配置".into()
+/// 凭据状态:看各网盘自己的凭据文件在不在(不实际调 API)
+pub(crate) fn creds_saved(kind: PanKind) -> bool {
+    let dir = pan::config_dir();
+    match kind {
+        PanKind::Baidu => dir.join("token.json").is_file() && dir.join("config.json").is_file(),
+        PanKind::Wopan => pan::wopan::token_saved(),
     }
+}
+
+fn cred_state(kind: PanKind) -> String {
+    if creds_saved(kind) { "已保存".into() } else { "未配置".into() }
 }

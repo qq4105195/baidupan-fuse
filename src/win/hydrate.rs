@@ -16,6 +16,7 @@
 //! 然后返回 Ok。
 
 use crate::core;
+use crate::pan::{NetFile, PanError};
 use crate::win::provider::WinProvider;
 use cloud_filter::error::{CloudErrorKind, CResult};
 use cloud_filter::filter::{info, ticket};
@@ -56,7 +57,7 @@ impl Hydrator {
         &self,
         prov: &WinProvider,
         remote: &str,
-        fs_id: u64,
+        f: &NetFile,
         size: u64,
         required: std::ops::Range<u64>,
         ticket: ticket::FetchData,
@@ -72,13 +73,13 @@ impl Hydrator {
         // 服务到文件尾:Full 水合 required 本就是全文件,恢复场景是缺失尾部
         let mut pos = required.start & !(ALIGN - 1);
         let end = size.max(required.end);
-        tracing::info!("水合 {remote}:{pos}..{end}(required {:?},fs_id {fs_id})", required);
+        tracing::info!("水合 {remote}:{pos}..{end}(required {:?},id {})", required, f.id);
 
-        if fs_id == 0 {
+        if f.id.is_empty() {
             // 身份解析失败(blob 坏 + 父目录也没查到),报错走失败应答
             let e = CloudErrorKind::InvalidRequest;
             if let Err(del) = ticket.fail(e, required.clone()) {
-                tracing::warn!("fs_id 未知且失败应答未送达:{del}");
+                tracing::warn!("条目 id 未知且失败应答未送达:{del}");
             }
             return Ok(());
         }
@@ -92,9 +93,9 @@ impl Hydrator {
             let len = BLOCK.min(end - pos);
             match prov.client.fetch_range(
                 &prov.dlink_cache,
-                fs_id,
+                f,
                 remote,
-                "hydrate",
+                "下载",
                 pos,
                 len,
                 1,
@@ -116,7 +117,9 @@ impl Hydrator {
                 Err(e) => {
                     // 网络/配额:失败应答带区间,应用侧立刻拿到错误而不是挂 60s
                     tracing::warn!("下载 {remote}@{pos}+{len} 失败:{e:#}");
-                    let kind = if crate::baidu::is_forbidden(&e) {
+                    let kind = if core::is_pan_err(&e, |pe| {
+                        matches!(pe, PanError::PermissionDenied)
+                    }) {
                         CloudErrorKind::AccessDenied
                     } else {
                         CloudErrorKind::NetworkUnavailable

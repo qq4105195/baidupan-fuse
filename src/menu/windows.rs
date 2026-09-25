@@ -1,13 +1,17 @@
-//! 控制台 Windows 菜单项:3 启动按需同步 / 4 停止 / 5 开机自启(注册表 Run 键)/
-//! 6 取消自启 / 7 设置(弹 GUI 窗口)。同步本体在 crate::win(Cloud Files API 提供方)。
+//! 控制台 Windows 菜单项(4-8):4 启动按需同步 / 5 停止 / 6 开机自启
+//! (注册表 Run 键)/ 7 取消自启 / 8 设置(弹 GUI 窗口)。
+//! 同步本体在 crate::win(Cloud Files API 提供方)。
+//! 共享项(1 切换网盘/2 登录/3 账号信息/9 进度)在 menu/mod.rs。
 
+use crate::pan::PanKind;
 use crate::settings::Settings;
 
 /// HKCU Run 键里自启项的名字
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_NAME: &str = "bdfs";
 
-pub fn status(st: &Settings) -> String {
+/// 状态行:当前网盘的同步根注册状态(kind 只用来决定调用方,注册按 sync_root 查)
+pub fn status(_kind: PanKind, st: &Settings) -> String {
     if crate::win::is_registered(&st.sync_root) {
         format!("同步:已注册({})", st.sync_root)
     } else {
@@ -24,36 +28,36 @@ pub fn autostart_status() -> String {
 }
 
 pub fn print_items() {
-    println!("  3. 同步        启动按需文件夹,前台运行,Ctrl-C 退出");
-    println!("  4. 停止同步");
-    println!("  5. 开机自动同步(登录启动托盘,托盘自动带起同步)");
-    println!("  6. 取消自动同步");
-    println!("  7. 设置        同步根/远端根目录/缓存");
+    println!("  4. 同步        启动按需文件夹,前台运行,Ctrl-C 退出");
+    println!("  5. 停止同步");
+    println!("  6. 开机自动同步(登录启动托盘,托盘自动带起同步)");
+    println!("  7. 取消自动同步");
+    println!("  8. 设置        同步根/远端根目录/缓存");
 }
 
-pub fn dispatch(choice: &str, st: &Settings) {
+pub fn dispatch(choice: &str, kind: PanKind, st: &Settings) {
     match choice {
-        "3" => {
-            if let Err(e) = crate::win::run(st) {
+        "4" => {
+            if let Err(e) = crate::win::run(st, kind) {
                 println!("同步失败:{e:#}");
             }
         }
-        "4" => stop(st),
-        "5" => install_autostart(),
-        "6" => remove_autostart(),
-        "7" => {
+        "5" => stop(kind),
+        "6" => install_autostart(),
+        "7" => remove_autostart(),
+        "8" => {
             // 设置从 M7 起是原生 GUI 窗口(和控制台问答说再见)
             if let Err(e) = crate::win::config_gui::run() {
                 println!("设置窗口失败:{e:#}");
             }
         }
-        _ => unreachable!("菜单 3-7 由共享骨架过滤后才进来"),
+        _ => unreachable!("菜单 4-8 由共享骨架过滤后才进来"),
     }
 }
 
 /// 停止同步:命名事件通知正在跑的同步进程(它走正常断开流程,不注销)
-fn stop(st: &Settings) {
-    if crate::win::stop(&st.sync_root) {
+fn stop(kind: PanKind) {
+    if crate::win::stop(kind) {
         println!("已通知同步进程退出。");
     } else {
         println!("没有在跑的同步进程。");

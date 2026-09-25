@@ -12,8 +12,8 @@
 //! 新占位符、水合写数据都属此类)直接丢;占位符且 !in_sync 才是用户改动。
 //! 平台按注册的 InSyncPolicy 在真实写入时自动清 in_sync,这就是脏信号。
 
-use crate::baidu::NetFile;
 use crate::core::{self, DirCache, SharedClient};
+use crate::pan::{NetFile, PanError};
 use crate::progress::Progress;
 use cloud_filter::placeholder::Placeholder;
 use std::collections::{HashMap, HashSet};
@@ -390,22 +390,23 @@ fn run_job(key: &Path, job: Job, ctx: &Ctx) -> anyhow::Result<Outcome> {
     }
 }
 
-/// 改过的占位符:上传 → 刷 blob(fs_id 变了!)→ mark_in_sync。
+/// 改过的占位符:上传 → 刷 blob(条目 id 变了!)→ mark_in_sync。
 /// 上传前快照 size/mtime,传完变了说明用户还在写 → Requeue
 fn upload_dirty(local: &Path, remote: &str, ctx: &Ctx) -> anyhow::Result<Outcome> {
     use cloud_filter::placeholder::UpdateOptions;
     let md0 = std::fs::metadata(local)?;
-    let new_id = core::upload_local_file(&ctx.client, &ctx.progress, local, remote, md0.len())?;
+    let mut nf = core::upload_local_file(&ctx.client, &ctx.progress, local, remote, md0.len())?;
     let md1 = std::fs::metadata(local)?;
     if md1.len() != md0.len() || mtime_s(&md1) != mtime_s(&md0) {
         tracing::info!("{} 上传期间又被写,重排", local.display());
         return Ok(Outcome::Requeue);
     }
-    let id = match new_id {
-        Some(id) => id,
-        None => resolve_remote_id(remote, ctx).unwrap_or(0), // 秒传:回查拿新 id
-    };
-    let blob = blob_for(id, false, md1.len(), mtime_s(&md1), remote);
+    if nf.id.is_empty() {
+        // 秒传拿不到新条目标识:按路径回查
+        nf = resolve_remote_entry(remote, ctx)
+            .ok_or_else(|| anyhow::anyhow!("上传成功但回查不到 {remote}"))?;
+    }
+    let blob = blob_from(&nf, md1.len(), mtime_s(&md1));
     // share 7:用户多半还开着文件;独占拿不到就当失败重试(update 拒并发)
     let f = std::fs::OpenOptions::new()
         .access_mode(0x4000_0000)
@@ -433,13 +434,14 @@ fn new_entry(local: &Path, remote: &str, ctx: &Ctx) -> anyhow::Result<Outcome> {
     }
     let md = std::fs::metadata(local)?;
     if md.is_dir() {
-        let id = match ctx.client.with(|c| c.mkdir(remote)) {
-            Ok(id) => id,
-            Err(e) if already_exists(&e) => resolve_remote_id(remote, ctx)
-                .ok_or_else(|| anyhow::anyhow!("mkdir 报已存在但回查不到 {remote}"))?,
-            Err(e) => return Err(e),
+        // mkdir 报任何错都先按路径回查一遍:已存在(竞态/重复事件)沿用
+        // 远端条目继续转占位符;回查不到才把原错误报上去——不嗅探 errno,
+        // 百度(-8/31061)和联通各自的说法都不用管
+        let nf = match ctx.client.with(|c| c.mkdir(remote)) {
+            Ok(nf) => nf,
+            Err(e) => resolve_remote_entry(remote, ctx).ok_or(e)?,
         };
-        let blob = blob_for(id, true, 0, 0, remote);
+        let blob = blob_from(&nf, 0, 0);
         let f = std::fs::OpenOptions::new()
             .access_mode(0x4000_0000)
             .share_mode(7)
@@ -455,12 +457,12 @@ fn new_entry(local: &Path, remote: &str, ctx: &Ctx) -> anyhow::Result<Outcome> {
         return Ok(Outcome::Done);
     }
     // 文件:上传 → 转占位符
-    let new_id = core::upload_local_file(&ctx.client, &ctx.progress, local, remote, md.len())?;
-    let id = match new_id {
-        Some(id) => id,
-        None => resolve_remote_id(remote, ctx).unwrap_or(0),
-    };
-    let blob = blob_for(id, false, md.len(), mtime_s(&md), remote);
+    let mut nf = core::upload_local_file(&ctx.client, &ctx.progress, local, remote, md.len())?;
+    if nf.id.is_empty() {
+        nf = resolve_remote_entry(remote, ctx)
+            .ok_or_else(|| anyhow::anyhow!("上传成功但回查不到 {remote}"))?;
+    }
+    let blob = blob_from(&nf, md.len(), mtime_s(&md));
     let f = std::fs::OpenOptions::new()
         .access_mode(0x4000_0000)
         .share_mode(7)
@@ -483,7 +485,13 @@ fn remote_move(from_local: &Path, to_local: &Path, to_remote: &str, ctx: &Ctx) -
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
-    match ctx.client.with(|c| c.mv(&from_remote, &dest, &newname)) {
+    // mv 需要源条目标识:按路径在父目录里找(本地普通文件没有 blob 可用)
+    let Some(src) = resolve_remote_entry(&from_remote, ctx) else {
+        tracing::warn!("远端无 {from_remote}(改名前未传完),改为按新名补传");
+        let _ = ctx.tx.send(Cmd::Added(to_local.to_path_buf()));
+        return Ok(Outcome::Done);
+    };
+    match ctx.client.with(|c| c.mv(&src, &dest, &newname)) {
         Ok(()) => {
             ctx.dir_cache.remove(&core::parent_of(&from_remote));
             ctx.dir_cache.remove(&dest);
@@ -501,9 +509,11 @@ fn remote_move(from_local: &Path, to_local: &Path, to_remote: &str, ctx: &Ctx) -
 
 /// 本地删除 → 远端删除。远端本就没有(没传过/已删)算成功
 fn remote_delete(remote: &str, ctx: &Ctx) -> anyhow::Result<Outcome> {
-    if let Err(e) = ctx.client.with(|c| c.delete(remote)) {
-        if !not_exist(&e) {
-            return Err(e);
+    if let Some(nf) = resolve_remote_entry(remote, ctx) {
+        if let Err(e) = ctx.client.with(|c| c.delete(&nf)) {
+            if !not_exist(&e) {
+                return Err(e);
+            }
         }
     }
     ctx.dir_cache.remove(&core::parent_of(remote));
@@ -513,28 +523,28 @@ fn remote_delete(remote: &str, ctx: &Ctx) -> anyhow::Result<Outcome> {
 
 // ---------- 杂项 ----------
 
-fn blob_for(id: u64, is_dir: bool, size: u64, mtime: i64, remote: &str) -> Vec<u8> {
+/// 用远端条目标识 + 本地实测元数据拼占位符 blob(id/fid 来自远端,
+/// size/mtime 优先本地的——上传后本地就是权威)
+fn blob_from(nf: &NetFile, size: u64, mtime: i64) -> Vec<u8> {
     super::identity::encode(&NetFile {
-        fs_id: id,
-        path: remote.to_string(),
-        name: Path::new(remote)
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-        is_dir,
+        id: nf.id.clone(),
+        fid: nf.fid.clone(),
+        path: nf.path.clone(),
+        name: nf.name.clone(),
+        is_dir: nf.is_dir,
         size,
         mtime,
     })
 }
 
-/// 按路径在父目录列表里回查 fs_id(秒传/异常时的兜底)
-fn resolve_remote_id(remote: &str, ctx: &Ctx) -> Option<u64> {
+/// 按路径在父目录列表里回查远端条目(秒传/改名/删除的兜底;
+/// 本地路径大小写可能与远端不一致,忽略大小写匹配)
+fn resolve_remote_entry(remote: &str, ctx: &Ctx) -> Option<NetFile> {
     let parent = core::parent_of(remote);
     let files = ctx.client.with(|c| c.list_dir(&parent)).ok()?;
     files
-        .iter()
+        .into_iter()
         .find(|f| f.path.eq_ignore_ascii_case(remote))
-        .map(|f| f.fs_id)
 }
 
 fn mtime_s(md: &std::fs::Metadata) -> i64 {
@@ -545,18 +555,10 @@ fn mtime_s(md: &std::fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 
-fn already_exists(e: &anyhow::Error) -> bool {
-    matches!(
-        e.downcast_ref::<crate::baidu::ApiError>(),
-        Some(ae) if ae.errno == -8 || ae.errno == 31061
-    )
-}
-
+/// 远端已不存在(PanError::NotFound;百度 errno -9/-31066、联通各自的
+/// 说法都在后端归一成这个,这里不嗅探 errno)
 fn not_exist(e: &anyhow::Error) -> bool {
-    matches!(
-        e.downcast_ref::<crate::baidu::ApiError>(),
-        Some(ae) if ae.errno == -9 || ae.errno == 31066
-    )
+    core::is_pan_err(e, |pe| matches!(pe, PanError::NotFound))
 }
 
 // ---------- watcher(ReadDirectoryChangesW,同步版) ----------

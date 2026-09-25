@@ -12,7 +12,8 @@
 //!   靠本线程的 PeekMessageW 泵驱动,不泵图标就死)
 
 use super::{sync_running, wstr};
-use crate::settings::Settings;
+use crate::pan::{self, PanKind};
+use crate::settings::Config;
 use anyhow::anyhow;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -47,8 +48,8 @@ enum SyncState {
 /// `quiet = false`(手点/双击桌面图标):开一个资源管理器窗口到同步根——
 /// OneDrive 式语义,双击桌面图标永远"打开网盘";托盘已在跑也一样。
 /// `quiet = true`(登录自启):只起托盘,别每次登录都弹文件夹。
-pub(crate) fn run(st: &Settings, quiet: bool) -> anyhow::Result<()> {
-    let sync_root = super::resolve_sync_root(&st.sync_root);
+pub(crate) fn run(kind: PanKind, quiet: bool) -> anyhow::Result<()> {
+    let sync_root = super::resolve_sync_root(&Config::load().settings_for(kind).sync_root);
     let first = claim_tray_instance()?;
     if !quiet {
         // explorer 即使成功也常返回 1,忽略状态
@@ -58,22 +59,22 @@ pub(crate) fn run(st: &Settings, quiet: bool) -> anyhow::Result<()> {
         // 已有托盘:开完文件夹就退(这就是"双击打不开"的正解——不是失败)
         return Ok(());
     }
-    let ui = TrayUi::build()?;
-    println!("bdfs 托盘已启动(右键图标操作,退出用托盘菜单)。");
-    println!("同步日志:%APPDATA%\\baidupan-fuse\\sync.log");
+    let ui = TrayUi::build(kind)?;
+    println!("bdfs 托盘已启动({}),右键图标操作,退出用托盘菜单。", kind.label());
+    println!("同步日志:%APPDATA%\\baidupan-fuse\\sync-{}.log", kind.id());
     use std::io::Write;
     let _ = std::io::stdout().flush();
     // 从这行起本进程不能再 println(见模块注释)
     unsafe { windows_sys::Win32::System::Console::FreeConsole() };
 
     let mut app = TrayApp {
+        kind,
         state: SyncState::Stopped,
         ui,
         sync_root,
-        sync_root_setting: st.sync_root.clone(),
         settings_fp: settings_fingerprint(),
     };
-    if sync_running() {
+    if sync_running(kind) {
         app.state = SyncState::External;
     } else {
         app.start_sync();
@@ -87,12 +88,12 @@ pub(crate) fn run(st: &Settings, quiet: bool) -> anyhow::Result<()> {
 // ---------- 托盘应用 ----------
 
 struct TrayApp {
+    /// 托盘管理的网盘(子进程 --backend、互斥/事件名、菜单文案都用它)
+    kind: PanKind,
     state: SyncState,
     ui: TrayUi,
-    /// 同步根(打开文件夹用)
+    /// 同步根(打开文件夹用;设置变更重启子进程时刷新)
     sync_root: PathBuf,
-    /// 设置里的同步根串(stop() 的参数,留字段对齐将来按根区分事件)
-    sync_root_setting: String,
     /// 子进程拉起时的 settings.json 指纹(轮询对比发现变更就重启它)
     settings_fp: u64,
 }
@@ -142,9 +143,9 @@ impl TrayApp {
                         .set_checked(crate::menu::autostart_exists());
                 } else if ev.id == ID_CONFIG {
                     // 设置是 GUI 窗口,别带控制台(否则会闪一个黑框)
-                    spawn_sub("config", false);
+                    spawn_sub(self.kind, "config", false);
                 } else if ev.id == ID_PROGRESS {
-                    spawn_sub("progress", true);
+                    spawn_sub(self.kind, "progress", true);
                 } else if ev.id == ID_QUIT {
                     self.stop_ours_graceful();
                     break 'outer;
@@ -159,6 +160,10 @@ impl TrayApp {
                     if fp != self.settings_fp {
                         tray_log("settings.json 变更,重启同步子进程");
                         self.stop_clicked();
+                        // 同步根可能也被改了(打开文件夹用的新路径)
+                        self.sync_root = super::resolve_sync_root(
+                            &Config::load().settings_for(self.kind).sync_root,
+                        );
                         self.start_sync();
                         self.paint_status();
                     }
@@ -169,15 +174,15 @@ impl TrayApp {
         }
     }
 
-    /// 起同步子进程(隐藏窗口,stdout/stderr 进 sync.log)
+    /// 起同步子进程(隐藏窗口,stdout/stderr 进 sync-<网盘>.log)
     fn start_sync(&mut self) {
         if !matches!(self.state, SyncState::Stopped) {
             return;
         }
-        match spawn_sync() {
+        match spawn_sync(self.kind) {
             Ok(c) => {
                 self.state = SyncState::Ours(c);
-                // 子进程自己 Settings::load,指纹按"它即将读到的"为准
+                // 子进程自己读设置,指纹按"它即将读到的"为准
                 self.settings_fp = settings_fingerprint();
             }
             Err(e) => tray_log(&format!("起同步子进程失败:{e}")),
@@ -186,7 +191,7 @@ impl TrayApp {
 
     /// 菜单"停止":命名事件谁家的同步都停;自己的子进程等它退完
     fn stop_clicked(&mut self) {
-        super::stop(&self.sync_root_setting);
+        super::stop(self.kind);
         if matches!(self.state, SyncState::Ours(_)) {
             self.wait_ours();
         }
@@ -196,7 +201,7 @@ impl TrayApp {
     /// 退出路径:只停自己拉起的子进程(外部起的 sync 不归托盘管)
     fn stop_ours_graceful(&mut self) {
         if matches!(self.state, SyncState::Ours(_)) {
-            super::stop(&self.sync_root_setting);
+            super::stop(self.kind);
             self.wait_ours();
         }
     }
@@ -230,12 +235,12 @@ impl TrayApp {
         // 先算迁移再赋值(避免持有 state 可变借用的同时改 state)
         let to_stopped = match &mut self.state {
             SyncState::Ours(c) => c.try_wait().ok().flatten().is_some(),
-            SyncState::External => !sync_running(),
+            SyncState::External => !sync_running(self.kind),
             SyncState::Stopped => false,
         };
         if to_stopped {
             self.state = SyncState::Stopped;
-        } else if matches!(self.state, SyncState::Stopped) && sync_running() {
+        } else if matches!(self.state, SyncState::Stopped) && sync_running(self.kind) {
             self.state = SyncState::External;
         }
         self.paint_status();
@@ -250,12 +255,12 @@ impl TrayApp {
             "同步:已停止(点击启动)"
         };
         let _ = self.ui.toggle.set_text(text);
-        let tip = if running {
-            "bdfs 同步:运行中"
-        } else {
-            "bdfs 同步:已停止"
-        };
-        let _ = self.ui.tray.set_tooltip(Some(tip));
+        let tip = format!(
+            "bdfs {}同步:{}",
+            self.kind.label(),
+            if running { "运行中" } else { "已停止" }
+        );
+        let _ = self.ui.tray.set_tooltip(Some(&tip));
     }
 
     fn open_folder(&self) {
@@ -276,9 +281,14 @@ struct TrayUi {
 }
 
 impl TrayUi {
-    fn build() -> anyhow::Result<Self> {
+    fn build(kind: PanKind) -> anyhow::Result<Self> {
         use tray_icon::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
-        let open = MenuItem::with_id(ID_OPEN, "打开「百度网盘」文件夹", true, None);
+        let open = MenuItem::with_id(
+            ID_OPEN,
+            format!("打开「{}」文件夹", kind.label()),
+            true,
+            None,
+        );
         let toggle = MenuItem::with_id(ID_TOGGLE, "同步:已停止(点击启动)", true, None);
         let autostart = CheckMenuItem::with_id(
             ID_AUTOSTART,
@@ -346,19 +356,21 @@ fn build_icon() -> tray_icon::Icon {
 
 // ---------- 子进程与工具 ----------
 
-/// 起隐藏同步子进程:无参 `sync`(子进程自己 Settings::load,托盘改设置后
-/// 重启即生效);stdout/stderr 截断写 sync.log(每次启动翻新)。
+/// 起隐藏同步子进程:`--backend <网盘> sync`(子进程自己读设置,托盘改设置后
+/// 重启即生效);stdout/stderr 截断写 sync-<网盘>.log(每次启动翻新)。
 /// 与外部 sync 撞车 → 子进程撞单实例互斥退 1,refresh_status 自愈成 External
-fn spawn_sync() -> std::io::Result<Child> {
+fn spawn_sync(kind: PanKind) -> std::io::Result<Child> {
     use std::os::windows::process::CommandExt;
-    let dir = crate::baidu::config_dir();
+    let dir = pan::config_dir();
     std::fs::create_dir_all(&dir)?;
     let log = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
-        .open(dir.join("sync.log"))?;
+        .open(dir.join(format!("sync-{}.log", kind.id())))?;
     Command::new(std::env::current_exe()?)
+        .arg("--backend")
+        .arg(kind.id())
         .arg("sync")
         .stdin(Stdio::null())
         .stdout(Stdio::from(log.try_clone()?))
@@ -367,8 +379,9 @@ fn spawn_sync() -> std::io::Result<Child> {
         .spawn()
 }
 
-/// 托盘拉子命令:设置是 GUI 窗口(不带控制台,免闪黑框);进度仍是控制台窗口
-fn spawn_sub(sub: &str, console: bool) {
+/// 托盘拉子命令:设置是 GUI 窗口(不带控制台,免闪黑框);进度仍是控制台窗口。
+/// 带上 --backend:进度/设置都对着托盘正在管的那个网盘
+fn spawn_sub(kind: PanKind, sub: &str, console: bool) {
     use std::os::windows::process::CommandExt;
     let flags = if console {
         CREATE_NEW_CONSOLE
@@ -376,6 +389,8 @@ fn spawn_sub(sub: &str, console: bool) {
         CREATE_NO_WINDOW
     };
     let r = Command::new(std::env::current_exe().unwrap_or_default())
+        .arg("--backend")
+        .arg(kind.id())
         .arg(sub)
         .creation_flags(flags)
         .spawn();
@@ -388,7 +403,7 @@ fn spawn_sub(sub: &str, console: bool) {
 fn settings_fingerprint() -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    std::fs::read(crate::baidu::config_dir().join("settings.json"))
+    std::fs::read(pan::config_dir().join("settings.json"))
         .unwrap_or_default()
         .hash(&mut h);
     h.finish()
@@ -397,7 +412,7 @@ fn settings_fingerprint() -> u64 {
 /// 托盘没有 stdout(FreeConsole 后 println 会 panic),出错追加写这
 fn tray_log(line: &str) {
     use std::io::Write;
-    let dir = crate::baidu::config_dir();
+    let dir = pan::config_dir();
     let _ = std::fs::create_dir_all(&dir);
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)

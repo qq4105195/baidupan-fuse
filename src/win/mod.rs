@@ -1,12 +1,14 @@
-//! Windows 模式:把百度网盘做成 OneDrive 式按需文件夹(Cloud Files API / cldapi)。
+//! Windows 模式:把网盘做成 OneDrive 式按需文件夹(Cloud Files API / cldapi)。
 //!
-//! 形态:注册一个同步根目录(默认 %USERPROFILE%\BaiduNetdisk),里面的文件是
-//! 云图标占位符;打开时按需水合(下载),右键"始终保留在此设备"= pin 全量落地,
-//! "释放空间"= 脱水回占位符;本地增删改改名回传网盘(后台队列)。
+//! 形态:每个网盘一个同步根(百度默认 %USERPROFILE%\BaiduNetdisk、
+//! 联通 %USERPROFILE%\Wopan),里面的文件是云图标占位符;打开时按需水合
+//! (下载),右键"始终保留在此设备"= pin 全量落地,"释放空间"= 脱水回占位符;
+//! 本地增删改改名回传网盘(后台队列)。百度/联通可同时各跑一个 sync 进程
+//! (单实例互斥按网盘区分)。
 //!
 //! 模块布局:
 //! - mod.rs        同步根注册/注销(幂等)、生命周期 run()、停止信号
-//! - identity.rs   占位符身份 blob 编解码(fs_id/is_dir/size/mtime,≤4KB)
+//! - identity.rs   占位符身份 blob 编解码(id/fid/is_dir/size/mtime,≤4KB)
 //! - provider.rs   WinProvider:cloud_filter SyncFilter 回调实现
 //! - hydrate.rs    fetch_data 水合管线(分块下载 + 取消)(M3)
 //! - syncback.rs   本地变更回传队列(防抖/重试/自触抑制)(M4)
@@ -21,6 +23,7 @@ mod syncback;
 
 pub(crate) mod tray;
 
+use crate::pan::PanKind;
 use crate::settings::Settings;
 use anyhow::{anyhow, Result};
 use std::path::{Path, PathBuf};
@@ -28,13 +31,20 @@ use std::path::{Path, PathBuf};
 /// 同步根提供方标识(SyncRootId 的第一段,格式 bdfs!<用户SID>!<账号>)
 pub const PROVIDER: &str = "bdfs";
 
-/// 单实例互斥 / 停止事件名(Local\ 会话命名空间,每个用户一套)
-const SINGLE_MUTEX: &str = r"Local\bdfs-sync-single";
-const STOP_EVENT: &str = r"Local\bdfs-sync-stop";
-
 /// UTF-16 + 结尾 NUL(windows-sys 的 PCWSTR 要这种)
 pub(crate) fn wstr(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// 单实例互斥名(Local\ 会话命名空间,每个用户一套)。按网盘区分:
+/// 百度/联通各允许一个 sync 进程,互不打架(同步根不同,回调各连各的)
+fn single_mutex(kind: PanKind) -> String {
+    format!(r"Local\bdfs-sync-single-{}", kind.id())
+}
+
+/// 停止事件名(同上按网盘区分)
+fn stop_event(kind: PanKind) -> String {
+    format!(r"Local\bdfs-sync-stop-{}", kind.id())
 }
 
 /// 同步根是否已注册(Explorer 是否已认下这个提供方)
@@ -47,18 +57,18 @@ pub fn is_registered(sync_root: &str) -> bool {
 
 /// 启动按需同步:检查支持 → 建目录 → 注册(幂等)→ 连接回调 → 前台跑到 Ctrl-C。
 /// 退出时只断开连接、不注销:占位符在离线状态仍可见(OneDrive 同款行为)
-pub fn run(st: &Settings) -> Result<()> {
+pub fn run(st: &Settings, kind: PanKind) -> Result<()> {
     let supported = cloud_filter::root::is_supported().map_err(|e| anyhow!("检查 Cloud Files API:{e}"))?;
     if !supported {
         anyhow::bail!("这台 Windows 不支持 Cloud Files API(需 Win10 1709+ / NTFS)");
     }
-    claim_single_instance()?;
+    claim_single_instance(kind)?;
     let sync_root = resolve_sync_root(&st.sync_root);
     std::fs::create_dir_all(&sync_root)?;
-    register(&sync_root)?;
+    register(&sync_root, kind)?;
     println!("同步根:{}(远端根 {})", sync_root.display(), st.root);
 
-    let prov = provider::WinProvider::new(st, sync_root.clone())?;
+    let prov = provider::WinProvider::new(st, sync_root.clone(), kind)?;
     // 启动扫(都在连接后异步动工——update/convert 是 provider-only 调用,
     // 连接本身毫秒级,线程先睡 1s 兜底):
     // 1) 修复上次进程暴死留下的撕裂目录 2) 脏扫补传断网改动/没传完的
@@ -85,7 +95,7 @@ pub fn run(st: &Settings) -> Result<()> {
         }
     })
     .map_err(|e| anyhow!("装 Ctrl-C 处理器失败:{e}"))?;
-    let stop_watcher = spawn_stop_watcher(tx);
+    let stop_watcher = spawn_stop_watcher(kind, tx);
     let _ = rx.recv();
     println!("正在断开(不注销,占位符保持可见)…");
     drop(stop_watcher);
@@ -94,9 +104,9 @@ pub fn run(st: &Settings) -> Result<()> {
 }
 
 /// 监听命名停止事件,触发时往 tx 发(与 Ctrl-C 同一通道);返回句柄 keep-alive
-fn spawn_stop_watcher(tx: std::sync::mpsc::Sender<()>) -> StopEvent {
+fn spawn_stop_watcher(kind: PanKind, tx: std::sync::mpsc::Sender<()>) -> StopEvent {
     use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-    let name = wstr(STOP_EVENT);
+    let name = wstr(&stop_event(kind));
     let evt = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
     if evt.is_null() {
         tracing::warn!(
@@ -131,8 +141,8 @@ impl Drop for StopEvent {
 /// 注册同步根(幂等:已注册直接返回)。策略:
 /// Hydration::Full(打开=整文件下载)+ Population::Full(展开目录时才回调填充)
 /// + 允许 pin("始终保留在此设备"/"释放空间"两个右键项)
-pub fn register(sync_root: &Path) -> Result<()> {
-    let id = sync_root_id()?;
+pub fn register(sync_root: &Path, kind: PanKind) -> Result<()> {
+    let id = sync_root_id(kind)?;
     if id.is_registered().map_err(|e| anyhow!("查询注册状态:{e}"))? {
         tracing::info!("同步根已注册,跳过");
         return Ok(());
@@ -141,7 +151,7 @@ pub fn register(sync_root: &Path) -> Result<()> {
     let info = SyncRootInfo::default()
         .with_path(sync_root)
         .map_err(|e| anyhow!("同步根路径不可用:{e}"))?
-        .with_display_name("百度网盘")
+        .with_display_name(kind.label())
         // 图标资源串:先借系统的云图标,Explorer 不识别就回落默认文件夹图标
         .with_icon(r"%SystemRoot%\System32\imageres.dll,-1043")
         .with_version("1.0.0")
@@ -163,14 +173,14 @@ pub fn register(sync_root: &Path) -> Result<()> {
         );
     id.register(info)
         .map_err(|e| anyhow!("注册同步根失败:{e}"))?;
-    println!("已注册同步根(Explorer 侧边栏会出现「百度网盘」)");
+    println!("已注册同步根(Explorer 侧边栏会出现「{}」)", kind.label());
     Ok(())
 }
 
 /// 注销同步根(菜单兜底用:进程崩了残留注册、或不想用了)。
 /// 已注销时按成功处理(幂等;0x80070490 = ERROR_NOT_FOUND)
-pub fn unregister() -> Result<()> {
-    match sync_root_id()?.unregister() {
+pub fn unregister(kind: PanKind) -> Result<()> {
+    match sync_root_id(kind)?.unregister() {
         Ok(()) => {
             println!("已注销同步根(本地文件保留为普通文件/占位符)");
             Ok(())
@@ -183,15 +193,15 @@ pub fn unregister() -> Result<()> {
     }
 }
 
-/// 同步根 ID:bdfs!<当前用户SID>!<账号名>。
-/// 账号名暂用固定串(v1 单账号机器;换账号 = 先注销再重登)
-fn sync_root_id() -> Result<cloud_filter::root::SyncRootId> {
+/// 同步根 ID:bdfs!<当前用户SID>!<网盘id>。
+/// 百度沿用老版的 "baidu"(老装机注册直接幂等命中);联通是 "wopan"
+fn sync_root_id(kind: PanKind) -> Result<cloud_filter::root::SyncRootId> {
     use cloud_filter::root::{SecurityId, SyncRootIdBuilder};
     Ok(SyncRootIdBuilder::new(PROVIDER)
         .user_security_id(
             SecurityId::current_user().map_err(|e| anyhow!("取当前用户 SID:{e}"))?,
         )
-        .account_name("baidu")
+        .account_name(kind.id())
         .build())
 }
 
@@ -208,17 +218,20 @@ pub fn resolve_sync_root(s: &str) -> PathBuf {
     }
 }
 
-/// 单实例:命名互斥,第二个 `bdfs sync` 直接提示退出(两个提供方连同一个
-/// 同步根会互相打架,回调随机被其中一个抢走)。互斥句柄进程存活期间持有,
-/// 故意 leak(进程退出系统自动回收)
-fn claim_single_instance() -> Result<()> {
+/// 单实例:命名互斥(按网盘),第二个 `bdfs --backend X sync` 直接提示退出
+/// (两个提供方连同一个同步根会互相打架,回调随机被其中一个抢走)。
+/// 互斥句柄进程存活期间持有,故意 leak(进程退出系统自动回收)
+fn claim_single_instance(kind: PanKind) -> Result<()> {
     use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::System::Threading::CreateMutexW;
-    let name = wstr(SINGLE_MUTEX);
+    let name = wstr(&single_mutex(kind));
     let m = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
     // ERROR_ALREADY_EXISTS(183):句柄有效但互斥已有人持有
     if !m.is_null() && unsafe { GetLastError() } == 183 {
-        anyhow::bail!("同步已在运行(单实例保护)。要停掉它:菜单 4 停止同步,或 Ctrl-C 那个窗口。");
+        anyhow::bail!(
+            "{} 同步已在运行(单实例保护)。要停掉它:菜单 5 停止同步,或 Ctrl-C 那个窗口。",
+            kind.label()
+        );
     }
     if m.is_null() {
         // 建互斥失败不拦运行(极少见;事件/Ctrl-C 退出仍可用)
@@ -229,13 +242,12 @@ fn claim_single_instance() -> Result<()> {
     Ok(())
 }
 
-/// 通知正在跑的同步进程退出;返回是否有进程被通知。
-fn stop_impl() -> bool {
+/// 通知正在跑的该网盘同步进程退出(命名事件);返回是否有进程被通知。
+pub fn stop(kind: PanKind) -> bool {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{OpenEventW, SetEvent};
     const EVENT_MODIFY_STATE: u32 = 0x0002;
-    let name = wstr(STOP_EVENT);
-    let evt = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) };
+    let evt = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, wstr(&stop_event(kind)).as_ptr()) };
     if evt.is_null() {
         return false; // 事件不存在 = 没有同步进程在跑
     }
@@ -244,19 +256,14 @@ fn stop_impl() -> bool {
     ok
 }
 
-/// 通知正在跑的同步进程退出(命名事件);返回是否有进程被通知。
-pub fn stop(_sync_root: &str) -> bool {
-    stop_impl()
-}
-
-/// 是否有同步进程在跑(OpenMutexW 探单实例互斥——互斥从进程启动就持有,
+/// 该网盘是否有同步进程在跑(OpenMutexW 探单实例互斥——互斥从进程启动就持有,
 /// 比停止事件准:事件要到 Session::connect 之后才建,有盲区。
 /// OpenMutexW 只开不建,绝不会误持有、挡住后续启动)
-pub(crate) fn sync_running() -> bool {
+pub(crate) fn sync_running(kind: PanKind) -> bool {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::OpenMutexW;
     const SYNCHRONIZE: u32 = 0x0010_0000;
-    let m = unsafe { OpenMutexW(SYNCHRONIZE, 0, wstr(SINGLE_MUTEX).as_ptr()) };
+    let m = unsafe { OpenMutexW(SYNCHRONIZE, 0, wstr(&single_mutex(kind)).as_ptr()) };
     if m.is_null() {
         return false;
     }

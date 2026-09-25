@@ -2,8 +2,8 @@
 //! M2 起支持目录枚举(fetch_placeholders);M3 起支持水合/取消/脱水。
 //! 回传(M4:closed/state_changed/dirty 扫)后续里程碑接入。
 
-use crate::baidu::NetFile;
 use crate::core;
+use crate::pan::{self, NetFile, PanError, PanKind};
 use crate::progress::Progress;
 use crate::settings::Settings;
 use cloud_filter::error::{CloudErrorKind, CResult};
@@ -86,11 +86,11 @@ pub struct WinProvider {
 }
 
 impl WinProvider {
-    pub fn new(st: &Settings, sync_root: PathBuf) -> anyhow::Result<Self> {
-        let client = std::sync::Arc::new(core::SharedClient::new(crate::baidu::BaiduClient::from_config()?));
+    pub fn new(st: &Settings, sync_root: PathBuf, kind: PanKind) -> anyhow::Result<Self> {
+        let client = std::sync::Arc::new(core::SharedClient::new(pan::client_for(kind)?));
         let dir_cache = std::sync::Arc::new(core::DirCache::new(st.dir_ttl));
         let dlink_cache = std::sync::Arc::new(core::DLinkCache::new(st.dlink_ttl));
-        let progress = Progress::new();
+        let progress = Progress::new_for(kind);
         let syncback = super::syncback::SyncBack::new(
             client.clone(),
             dir_cache.clone(),
@@ -184,37 +184,45 @@ impl WinProvider {
         }
     }
 
-    /// 解析水合目标的 fs_id:优先身份 blob;id=0(秒传)或 blob 坏时
-    /// 按父目录列表回查(本地路径大小写可能与远端不一致,忽略大小写匹配)。
-    /// 查不到返回 0,由水合管线发失败应答
-    fn resolve_fs_id(&self, request: &Request, remote: &str) -> u64 {
-        if let Some(id) = super::identity::decode(request.file_blob()).filter(|i| i.id != 0) {
-            return id.id;
+    /// 解析远端条目(水合/删除/改名都要它):优先身份 blob;id 为空(秒传)
+    /// 或 blob 坏时按父目录列表回查(本地路径大小写可能与远端不一致,
+    /// 忽略大小写匹配)。查不到返回 None,由调用方决定失败应答/放行
+    fn resolve_remote_entry(&self, request: &Request, remote: &str) -> Option<NetFile> {
+        if let Some(nf) = super::identity::decode(request.file_blob())
+            .filter(|i| !i.id.is_empty())
+            .map(|i| i.to_netfile(remote, file_name_of(remote)))
+        {
+            return Some(nf);
         }
+        self.resolve_by_path(remote)
+    }
+
+    /// 按路径在父目录列表里回查(watcher 场景没有 blob,也走这里)
+    fn resolve_by_path(&self, remote: &str) -> Option<NetFile> {
         let parent = core::parent_of(remote);
         match self.dir_cache.get_or_fetch(&self.client, &parent) {
             Ok(files) => {
                 let hit = files
                     .iter()
                     .find(|f| f.path.eq_ignore_ascii_case(remote))
-                    .map(|f| f.fs_id);
-                match hit {
-                    Some(id) => {
-                        tracing::debug!("fs_id 回查命中:{remote} -> {id}");
-                        id
-                    }
-                    None => {
-                        tracing::warn!("父目录里找不到 {remote},无法解析 fs_id");
-                        0
-                    }
+                    .cloned();
+                match &hit {
+                    Some(nf) => tracing::debug!("条目回查命中:{remote} -> {}", nf.id),
+                    None => tracing::warn!("父目录里找不到 {remote}"),
                 }
+                hit
             }
             Err(e) => {
-                tracing::warn!("回查 fs_id 列 {parent} 失败:{e:#}");
-                0
+                tracing::warn!("回查列 {parent} 失败:{e:#}");
+                None
             }
         }
     }
+}
+
+/// 路径最后一段(远端条目名;"/" 返回空)
+fn file_name_of(remote: &str) -> &str {
+    remote.rsplit('/').next().unwrap_or("")
 }
 
 impl SyncFilter for WinProvider {
@@ -240,11 +248,17 @@ impl SyncFilter for WinProvider {
         if info.interrupted_hydration() {
             tracing::info!("续传(上次水合被中断):{remote}");
         }
-        let fs_id = self.resolve_fs_id(&request, &remote);
+        let Some(nf) = self.resolve_remote_entry(&request, &remote) else {
+            // 身份解析失败(blob 坏 + 父目录也没查到):失败应答带区间,
+            // 应用侧立刻拿到错误而不是挂 60s 超时
+            tracing::error!("无法解析远端条目:{remote}");
+            let _ = ticket.fail(CloudErrorKind::InvalidRequest, info.required_file_range());
+            return Ok(());
+        };
         self.hydrator.fetch(
             self,
             &remote,
-            fs_id,
+            &nf,
             request.file_size(),
             info.required_file_range(),
             ticket,
@@ -382,15 +396,28 @@ impl SyncFilter for WinProvider {
             return ticket.pass().map_err(|_| CloudErrorKind::Unsuccessful);
         };
         tracing::info!("删除 {remote}(is_dir={})", info.is_directory());
-        match self.client.with(|c| c.delete(&remote)) {
+        // delete 要条目标识:blob 优先,回查兜底;远端本就没有就视为已删,放行
+        let Some(nf) = self.resolve_remote_entry(&request, &remote) else {
+            tracing::warn!("远端无 {remote},视为已删,放行本地删除");
+            self.syncback.mark_handled(path); // 抵掉 watcher 的 Removed
+            return ticket.pass().map_err(|_| CloudErrorKind::Unsuccessful);
+        };
+        match self.client.with(|c| c.delete(&nf)) {
             Ok(()) => {
                 self.dir_cache.remove(&core::parent_of(&remote));
                 self.syncback.mark_handled(path); // 抵掉 watcher 的 Removed
                 ticket.pass().map_err(|_| CloudErrorKind::Unsuccessful)
             }
-            Err(e) if crate::baidu::is_forbidden(&e) => {
+            Err(e) if core::is_pan_err(&e, |pe| matches!(pe, PanError::PermissionDenied)) => {
                 tracing::error!("远端删除 {remote} 被拒:{e:#}");
                 Err(CloudErrorKind::AccessDenied)
+            }
+            Err(e) if core::is_pan_err(&e, |pe| matches!(pe, PanError::NotFound)) => {
+                // 解析到了但删除时说没有(竞态):同样视为已删
+                tracing::warn!("远端删除 {remote} 时已不存在,放行");
+                self.dir_cache.remove(&core::parent_of(&remote));
+                self.syncback.mark_handled(path);
+                ticket.pass().map_err(|_| CloudErrorKind::Unsuccessful)
             }
             Err(e) => {
                 tracing::error!("远端删除 {remote} 失败:{e:#}");
@@ -424,15 +451,26 @@ impl SyncFilter for WinProvider {
         if !info.target_in_scope() {
             // 移出根 = 从这棵树消失:远端删源,失败弹回(别让本地先没)
             tracing::info!("移出同步根,远端删源:{from_remote}");
-            return match self.client.with(|c| c.delete(&from_remote)) {
-                Ok(()) => {
-                    self.dir_cache.remove(&core::parent_of(&from_remote));
+            return match self.resolve_by_path(&from_remote) {
+                Some(nf) => match self.client.with(|c| c.delete(&nf)) {
+                    Ok(()) => {
+                        self.dir_cache.remove(&core::parent_of(&from_remote));
+                        self.syncback.mark_handled(from);
+                        ticket.pass().map_err(|_| CloudErrorKind::Unsuccessful)
+                    }
+                    Err(e) if core::is_pan_err(&e, |pe| matches!(pe, PanError::NotFound)) => {
+                        // 远端本就没有:本地先没就先没
+                        self.syncback.mark_handled(from);
+                        ticket.pass().map_err(|_| CloudErrorKind::Unsuccessful)
+                    }
+                    Err(e) => {
+                        tracing::error!("移出时远端删 {from_remote} 失败:{e:#}");
+                        Err(map_cloud_err(&e))
+                    }
+                },
+                None => {
                     self.syncback.mark_handled(from);
                     ticket.pass().map_err(|_| CloudErrorKind::Unsuccessful)
-                }
-                Err(e) => {
-                    tracing::error!("移出时远端删 {from_remote} 失败:{e:#}");
-                    Err(map_cloud_err(&e))
                 }
             };
         }
@@ -445,7 +483,14 @@ impl SyncFilter for WinProvider {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
         tracing::info!("改名 {from_remote} → {to_remote}(is_dir={})", info.is_directory());
-        match self.client.with(|c| c.mv(&from_remote, &dest, &newname)) {
+        // mv 要源条目标识:blob 优先,回查兜底;查不到说明远端本就没有
+        // (未传完就被改名),照放——本地条目随后按新名走 NewEntry 补传
+        let Some(src) = self.resolve_remote_entry(&request, &from_remote) else {
+            tracing::warn!("远端无 {from_remote},放行本地改名(之后按新名补传)");
+            self.syncback.new_entry(to.clone());
+            return ticket.pass().map_err(|_| CloudErrorKind::Unsuccessful);
+        };
+        match self.client.with(|c| c.mv(&src, &dest, &newname)) {
             Ok(()) => {
                 self.dir_cache.remove(&core::parent_of(&from_remote));
                 self.dir_cache.remove(&dest);
@@ -574,7 +619,7 @@ fn list_local_entries(dir: &std::path::Path) -> std::collections::HashMap<String
     m
 }
 
-/// 把普通目录转回占位符目录(blob 补不回来——身份用 id=0 占位,
+/// 把普通目录转回占位符目录(blob 补不回来——身份用空 id 占位,
 /// 水合/回传时会按父目录回查)。has_children 置 on-demand population:
 /// 转完平台在下次展开时回调 fetch_placeholders 补条目
 /// (不带的话默认视为"已填充完毕",目录会一直空着)
@@ -582,7 +627,8 @@ fn repair_plain_dir(local: &Path) {
     use cloud_filter::placeholder::ConvertOptions;
     use std::os::windows::fs::OpenOptionsExt;
     let blob = super::identity::encode(&NetFile {
-        fs_id: 0,
+        id: String::new(),
+        fid: String::new(),
         path: String::new(),
         name: local.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
         is_dir: true,
@@ -666,7 +712,7 @@ fn win_name_ok(name: &str) -> bool {
 /// 把 anyhow 错误翻成给平台的反馈:网络类 → NetworkUnavailable,其余 → Unsuccessful
 fn map_cloud_err(e: &anyhow::Error) -> CloudErrorKind {
     tracing::warn!("回调失败:{e:#}");
-    if crate::baidu::is_forbidden(e) {
+    if core::is_pan_err(e, |pe| matches!(pe, PanError::PermissionDenied)) {
         CloudErrorKind::AccessDenied
     } else {
         CloudErrorKind::Unsuccessful
