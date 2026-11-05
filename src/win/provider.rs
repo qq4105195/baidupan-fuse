@@ -659,6 +659,11 @@ fn repair_plain_dir(local: &Path) {
 
 /// 建一个占位符条目(文件带大小/目录带目录属性,时间都取远端 mtime)
 fn push_placeholder(out: &mut Vec<PlaceholderFile>, f: &NetFile) {
+    out.push(ph_builder(f).mark_in_sync());
+}
+
+/// 条目 → 占位符构建器(fetch 回调收集 / 启动对账立即建 两种用法共用)
+fn ph_builder(f: &NetFile) -> PlaceholderFile {
     let ft = filetime(f.mtime);
     let md = if f.is_dir {
         Metadata::directory()
@@ -668,12 +673,48 @@ fn push_placeholder(out: &mut Vec<PlaceholderFile>, f: &NetFile) {
     .last_write_time(ft)
     .creation_time(ft)
     .last_access_time(ft);
-    out.push(
-        PlaceholderFile::new(&f.name)
-            .metadata(md)
-            .blob(super::identity::encode(f))
-            .mark_in_sync(),
-    );
+    PlaceholderFile::new(&f.name).metadata(md).blob(super::identity::encode(f))
+}
+
+/// 启动对账:cldapi 的"已填充"目录永远不会重新回调 fetch_placeholders,
+/// 远端后来新增的条目只有靠这里主动补建占位符(只补缺,不删不改,安全面窄)。
+/// v1 只对同步根做(每次启动 1 次列表调用);深层目录的对账是路线图第 6 条
+impl WinProvider {
+    pub(crate) fn reconcile_root(&self) {
+        let Some(remote) = core::local_to_remote(&self.sync_root, &self.sync_root, &self.root)
+        else {
+            return;
+        };
+        let files = match self.dir_cache.get_or_fetch(&self.client, &remote) {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::warn!("启动对账:列 {remote} 失败({e:#}),跳过(浏览时还会再试)");
+                return;
+            }
+        };
+        let existing = list_local_entries(&self.sync_root);
+        let mut created = 0usize;
+        for f in files.iter() {
+            if !win_name_ok(&f.name) {
+                continue;
+            }
+            if let Some(ent) = existing.get(&f.name.to_lowercase()) {
+                // 与 fetch_placeholders 同款:残迹普通目录转回占位符
+                if f.is_dir && ent == &LocalEntry::PlainDir {
+                    let local = self.sync_root.join(&f.name);
+                    std::thread::spawn(move || repair_plain_dir(&local));
+                }
+                continue;
+            }
+            match ph_builder(f).mark_in_sync().create::<std::path::PathBuf>(&self.sync_root) {
+                Ok(_) => created += 1,
+                Err(e) => tracing::warn!("启动对账:建 {} 失败:{e}", f.name),
+            }
+        }
+        if created > 0 {
+            tracing::info!("启动对账:根目录补建了 {created} 个缺失的占位符");
+        }
+    }
 }
 
 /// epoch 秒 → Windows FILETIME(1601-01-01 起、100ns 单位)

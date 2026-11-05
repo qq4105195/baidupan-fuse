@@ -39,7 +39,7 @@ const ID_OPEN_WOPAN: &str = "open-wopan";
 const ID_TOGGLE_BAIDU: &str = "toggle-baidu";
 const ID_TOGGLE_WOPAN: &str = "toggle-wopan";
 const ID_AUTOSTART: &str = "autostart";
-const ID_CONFIG: &str = "settings";
+const ID_MANAGER: &str = "manager";
 const ID_PROGRESS: &str = "progress";
 const ID_QUIT: &str = "quit";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -56,6 +56,16 @@ enum SyncState {
     Ours(Child),
     /// 别处起的同步(控制台/上次托盘残留的孤儿):能停,管不到退出
     External,
+}
+
+/// 管理中心发来的启停意图(命名事件,watcher 线程转成消息进主循环)。
+/// 暂停必须走托盘:park 住自动拉起是托盘的状态;管理中心直接发停止事件的话,
+/// 下个轮询周期托盘会把同步又拉起来,变成"暂停无效"。
+/// Restart 是「刷新远端」:重启同步进程,启动对账会补全根目录占位符
+enum SyncCmd {
+    Start(PanKind),
+    Park(PanKind),
+    Restart(PanKind),
 }
 
 /// 一个网盘一个槽:托盘对每个网盘独立开/停/显示
@@ -123,6 +133,7 @@ pub(crate) fn run(quiet: bool) -> anyhow::Result<()> {
         slots,
         ui,
         settings_fp: settings_fingerprint(),
+        cmd_rx: spawn_cmd_watchers(),
     };
     app.adopt_or_start_all();
     app.paint_status();
@@ -139,6 +150,8 @@ struct TrayApp {
     ui: TrayUi,
     /// 子进程拉起时的 settings.json 指纹(轮询对比发现变更就全部重启)
     settings_fp: u64,
+    /// 管理中心的启停请求(watcher 线程 → 主循环)
+    cmd_rx: std::sync::mpsc::Receiver<SyncCmd>,
 }
 
 impl TrayApp {
@@ -183,15 +196,70 @@ impl TrayApp {
                         .ui
                         .autostart
                         .set_checked(crate::menu::autostart_exists());
-                } else if ev.id == ID_CONFIG {
-                    // 设置是 GUI 窗口,别带控制台(否则会闪一个黑框)
-                    spawn_sub("config", false);
+                } else if ev.id == ID_MANAGER {
+                    // 管理中心是 WebView2 窗口,纯 GUI 不带控制台
+                    spawn_sub("manager", false);
                 } else if ev.id == ID_PROGRESS {
                     spawn_sub("progress", true);
                 } else if ev.id == ID_QUIT {
                     self.stop_all_ours();
+                    // 管理窗口关窗只是隐藏,退出得点名叫它
+                    crate::win::manager::request_quit();
                     break 'outer;
                 }
+            }
+            // 左键单击/双击托盘图标 = 打开管理中心(OneDrive 语义;菜单仍只认右键)
+            while let Ok(ev) = tray_icon::TrayIconEvent::receiver().try_recv() {
+                let open = match &ev {
+                    tray_icon::TrayIconEvent::Click {
+                        button: tray_icon::MouseButton::Left,
+                        button_state: tray_icon::MouseButtonState::Up,
+                        ..
+                    } => true,
+                    tray_icon::TrayIconEvent::DoubleClick { .. } => true,
+                    _ => false,
+                };
+                if open {
+                    spawn_sub("manager", false);
+                }
+            }
+            // 管理中心的启停请求:暂停 = stop + park(不再自动拉);启动 = 解除 park 并拉起
+            while let Ok(cmd) = self.cmd_rx.try_recv() {
+                match cmd {
+                    SyncCmd::Park(k) => {
+                        let i = self.slots.iter().position(|s| s.kind == k);
+                        if let Some(i) = i {
+                            if self.slots[i].running() {
+                                super::stop(k);
+                                self.wait_ours(i);
+                            }
+                            self.slots[i].parked = true;
+                        }
+                    }
+                    SyncCmd::Start(k) => {
+                        let i = self.slots.iter().position(|s| s.kind == k);
+                        if let Some(i) = i {
+                            self.slots[i].parked = false;
+                            if matches!(self.slots[i].state, SyncState::Stopped) {
+                                self.start_slot(i);
+                            }
+                        }
+                    }
+                    SyncCmd::Restart(k) => {
+                        let i = self.slots.iter().position(|s| s.kind == k);
+                        if let Some(i) = i {
+                            if self.slots[i].running() {
+                                super::stop(k);
+                                self.wait_ours(i);
+                            }
+                            self.slots[i].parked = false;
+                            if matches!(self.slots[i].state, SyncState::Stopped) {
+                                self.start_slot(i);
+                            }
+                        }
+                    }
+                }
+                self.paint_status();
             }
             if last_poll.elapsed() >= POLL {
                 self.refresh_all();
@@ -428,7 +496,7 @@ impl TrayUi {
             crate::menu::autostart_exists(),
             None,
         );
-        let config = MenuItem::with_id(ID_CONFIG, "设置…", true, None);
+        let manager = MenuItem::with_id(ID_MANAGER, "管理中心", true, None);
         let progress = MenuItem::with_id(ID_PROGRESS, "传输进度…", true, None);
         let quit = MenuItem::with_id(ID_QUIT, "退出", true, None);
 
@@ -440,7 +508,7 @@ impl TrayUi {
             .and_then(|_| menu.append(&toggle_wopan))
             .and_then(|_| menu.append(&PredefinedMenuItem::separator()))
             .and_then(|_| menu.append(&autostart))
-            .and_then(|_| menu.append(&config))
+            .and_then(|_| menu.append(&manager))
             .and_then(|_| menu.append(&progress))
             .and_then(|_| menu.append(&PredefinedMenuItem::separator()))
             .and_then(|_| menu.append(&quit))
@@ -491,10 +559,87 @@ fn build_icon() -> tray_icon::Icon {
 
 // ---------- 子进程与工具 ----------
 
+/// 托盘进程是否在跑(管理中心据此决定启停走事件还是自己兜底)
+pub(crate) fn tray_running() -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::OpenMutexW;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    let m = unsafe { OpenMutexW(SYNCHRONIZE, 0, wstr(TRAY_MUTEX).as_ptr()) };
+    if m.is_null() {
+        return false;
+    }
+    unsafe { CloseHandle(m) };
+    true
+}
+
+/// 管理中心启停请求的命名事件名(act = start / park)
+fn sync_cmd_event(kind: PanKind, act: &str) -> String {
+    format!(r"Local\bdfs-sync-{act}-{}", kind.id())
+}
+
+/// 请求托盘暂停某盘同步(stop + park,不再自动拉起);false = 托盘不在场
+pub(crate) fn request_park(kind: PanKind) -> bool {
+    set_named_event(&sync_cmd_event(kind, "park"))
+}
+
+/// 请求托盘启动某盘同步(解除 park 并拉起);false = 托盘不在场
+pub(crate) fn request_start(kind: PanKind) -> bool {
+    set_named_event(&sync_cmd_event(kind, "start"))
+}
+
+/// 请求托盘重启某盘同步(「刷新远端」用:重启触发启动对账补全根目录);false = 托盘不在场
+pub(crate) fn request_restart(kind: PanKind) -> bool {
+    set_named_event(&sync_cmd_event(kind, "restart"))
+}
+
+fn set_named_event(name: &str) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenEventW, SetEvent};
+    const EVENT_MODIFY_STATE: u32 = 0x0002;
+    let evt = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, wstr(name).as_ptr()) };
+    if evt.is_null() {
+        return false; // 事件不存在 = 托盘没在跑
+    }
+    let ok = unsafe { SetEvent(evt) } != 0;
+    unsafe { CloseHandle(evt) };
+    ok
+}
+
+/// 托盘侧 watcher:每个盘 × {start,park} 一条常驻线程,等命名事件 →
+/// mpsc 送给主循环处理。事件由本托盘 CreateEventW 创建(先于管理中心
+/// 发信号才有接收方;托盘没跑时管理中心走兜底路径)
+fn spawn_cmd_watchers() -> std::sync::mpsc::Receiver<SyncCmd> {
+    use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    let (tx, rx) = std::sync::mpsc::channel::<SyncCmd>();
+    for kind in PanKind::all() {
+        for act in ["start", "park", "restart"] {
+            let tx = tx.clone();
+            let name = wstr(&sync_cmd_event(kind, act));
+            std::thread::spawn(move || {
+                // 自动复位事件;句柄随进程回收,不 CloseHandle
+                let evt = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
+                if evt.is_null() {
+                    return;
+                }
+                let h = evt as usize;
+                loop {
+                    unsafe { WaitForSingleObject(h as *mut core::ffi::c_void, 0xFFFF_FFFF) };
+                    let _ = tx.send(match act {
+                        "start" => SyncCmd::Start(kind),
+                        "park" => SyncCmd::Park(kind),
+                        _ => SyncCmd::Restart(kind),
+                    });
+                }
+            });
+        }
+    }
+    rx
+}
+
 /// 起隐藏同步子进程:`--backend <网盘> sync`(子进程自己读设置,托盘改设置后
 /// 重启即生效);stdout/stderr 截断写 sync-<网盘>.log(每次启动翻新)。
 /// 与外部 sync 撞车 → 子进程撞单实例互斥退 1,refresh 自愈成 External
-fn spawn_sync(kind: PanKind) -> std::io::Result<Child> {
+pub(crate) fn spawn_sync(kind: PanKind) -> std::io::Result<Child> {
     use std::os::windows::process::CommandExt;
     let dir = pan::config_dir();
     std::fs::create_dir_all(&dir)?;

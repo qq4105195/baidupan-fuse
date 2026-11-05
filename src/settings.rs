@@ -103,14 +103,21 @@ fn default_sync_root(name: &str) -> String {
 pub struct Config {
     /// 当前操作的网盘(菜单/裸 sync 默认用它),存 PanKind::id()
     pub backend: String,
+    /// 管理中心主题:system / light / dark(仅管理窗口读写,同步不消费)
+    pub theme: String,
     pub baidu: Settings,
     pub wopan: Settings,
+}
+
+fn default_theme() -> String {
+    "system".into()
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             backend: PanKind::Baidu.id().into(),
+            theme: default_theme(),
             baidu: Settings::for_kind(PanKind::Baidu),
             wopan: Settings::for_kind(PanKind::Wopan),
         }

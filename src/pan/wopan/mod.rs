@@ -242,12 +242,23 @@ impl WopanClient {
         Ok(())
     }
 
-    /// 刷新 token。**refresh token 是轮换的**,新值必须立刻落盘
+    /// 刷新 token。**refresh token 是轮换的**,新值必须立刻落盘。
+    /// 刷新前先重读盘上的 wopan.json:管理中心/CLI 重新登录写的新 token,
+    /// 靠这里让常驻同步进程自愈(内存里的旧 refresh token 可能已被顶掉)
     fn refresh(&mut self) -> Result<()> {
+        if let Ok(disk) = WopanToken::load() {
+            if disk.access_token != self.token.access_token {
+                self.token = disk;
+                if self.token.expires_at > api::now_secs() + 120 {
+                    tracing::info!("换用盘上的新 token(检测到重新登录),跳过刷新");
+                    return Ok(());
+                }
+            }
+        }
         if self.token.refresh_token.is_empty() {
             bail!("没有 refresh_token,无法自动续期,请重新登录");
         }
-        let rsp = self.dispatch_raw(
+        let rsp = match self.dispatch_raw(
             Channel::ApiUser,
             "AppRefreshToken",
             &json!({
@@ -255,7 +266,16 @@ impl WopanClient {
                 "clientSecret": String::from_utf8_lossy(crypto::CLIENT_SECRET),
             }),
             ParamMode::ClientSecret,
-        )?;
+        ) {
+            Ok(v) => v,
+            // 8005 = refresh token 被服务端拒绝(被其他设备登录顶掉 / 放太久过期)。
+            // 常驻进程自己无解,把"该怎么办"说清楚
+            Err(e) if format!("{e:#}").contains("8005") => bail!(
+                "refresh token 已被服务端拒绝(code=8005,可能被其他设备登录顶掉或已过期)。\
+                 请在管理中心重新登录联通云盘,登录后同步会自动恢复,无需重启"
+            ),
+            Err(e) => return Err(e),
+        };
         let access = rsp
             .get("access_token")
             .and_then(|v| v.as_str())
@@ -450,13 +470,16 @@ impl WopanClient {
                 cur_path.clone()
             };
             cur_path = crate::core::join_path(&parent, seg);
-            // 在父目录里找这一段(目录条目)
+            // 在父目录里找这一段(目录条目)。entry_type:0=目录→Some(true)、
+            // 1=文件→Some(false)——这里要的是目录,必须匹配 Some(true)
+            // (原来写成 Some(false) 匹配成了"名为 seg 的文件":自顶向下浏览
+            // 时 dir_ids 缓存全命中掩盖了它,冷进程直接解析深层路径才炸)
             let found = self
                 .list_entries(&cur_id)?
                 .into_iter()
                 .find(|e| {
                     e.get("name").and_then(|v| v.as_str()) == Some(seg)
-                        && entry_type(e) == Some(false)
+                        && entry_type(e) == Some(true)
                 })
                 .ok_or_else(|| {
                     anyhow::Error::new(PanError::NotFound)

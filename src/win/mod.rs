@@ -13,10 +13,12 @@
 //! - hydrate.rs    fetch_data 水合管线(分块下载 + 取消)(M3)
 //! - syncback.rs   本地变更回传队列(防抖/重试/自触抑制)(M4)
 //! - tray.rs       系统托盘:管理隐藏 sync 子进程的日常入口(M6)
-//! - config_gui.rs 设置窗口:原生 Win32 对话框(`bdfs config`/托盘「设置…」)(M7)
+//! - config_gui.rs 旧设置窗口:原生 Win32 对话框(`bdfs config`,M7;功能被管理中心覆盖,保留作后备)
+//! - manager.rs    管理中心(M10):WebView2 + 内嵌 HTML,总览/盘详情/传输/日志/登录向导
 
 pub(crate) mod config_gui;
 mod hydrate;
+pub(crate) mod manager;
 mod identity;
 mod provider;
 mod syncback;
@@ -73,6 +75,9 @@ pub fn run(st: &Settings, kind: PanKind) -> Result<()> {
     // 连接本身毫秒级,线程先睡 1s 兜底):
     // 1) 修复上次进程暴死留下的撕裂目录 2) 脏扫补传断网改动/没传完的
     prov.syncback.scan_after_connect(sync_root.clone());
+    // 启动对账:补建根目录缺失的占位符(cldapi"已填充"目录不会重新回调,
+    // 远端新增的条目只能主动补;见 provider.rs reconcile_root)
+    prov.reconcile_root();
     let repair_root = sync_root.clone();
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(1));

@@ -5,6 +5,11 @@
 //! 裸跑(不带子命令)进交互控制台,子命令供脚本使用;
 //! --backend 选网盘(默认用设置里当前选中的,再默认百度)。
 
+// Windows 用 GUI 子系统:双击/托盘拉起不闪控制台黑窗。代价是启动时
+// stdout/stderr 句柄无效,println 会 panic——ensure_stdio() 在 main 最前
+// 把它们挂回父控制台(终端场景)或 NUL(双击场景)
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod core;
 #[cfg(unix)]
 mod daemon;
@@ -90,7 +95,16 @@ enum Cmd {
         #[arg(long)]
         quiet: bool,
     },
-    /// 打开设置窗口(托盘「设置…」弹的就是它;保存后同步自动重启生效)
+    /// 打开交互控制台(Windows 裸跑 bdfs 现在直接开管理中心,老菜单从这里进)
+    #[cfg(windows)]
+    Menu,
+    /// 打开管理中心(WebView2):总览/盘详情/传输/日志/设置一体;
+    /// 托盘「管理中心」/单击托盘图标弹的就是它,慢操作(登录/查容量)
+    /// 全在后台线程,窗口不冻结
+    #[cfg(windows)]
+    Manager,
+    /// 打开设置窗口(托盘「设置…」弹出的原生 Win32 对话框;保存后同步自动重启生效)。
+    /// 功能已被「管理中心」覆盖,保留作无 WebView2 环境的后备
     #[cfg(windows)]
     Config,
     /// 显示传输进度,按回车退出(托盘「传输进度…」用;也可手动跑)
@@ -140,6 +154,8 @@ enum Cmd {
 }
 
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    ensure_stdio();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -155,9 +171,19 @@ fn main() -> Result<()> {
         None => settings::Config::load().current_kind(),
     };
 
-    // 裸跑:交互控制台(新机器按菜单走完登录/挂载/自启)
+    // 裸跑:Windows 直接开管理中心(登录/配置/传输一体,新机器首跑向导
+    // 也在里面);unix 进交互控制台。老控制台在 Windows 挪到 `bdfs menu`
     let cmd = match cli.cmd {
-        None => return menu::run(),
+        None => {
+            #[cfg(windows)]
+            {
+                return win::manager::run();
+            }
+            #[cfg(unix)]
+            {
+                return menu::run();
+            }
+        }
         Some(c) => c,
     };
     match cmd {
@@ -231,6 +257,10 @@ fn main() -> Result<()> {
         },
         #[cfg(windows)]
         Cmd::Tray { quiet } => win::tray::run(quiet)?,
+        #[cfg(windows)]
+        Cmd::Menu => menu::run()?,
+        #[cfg(windows)]
+        Cmd::Manager => win::manager::run()?,
         #[cfg(windows)]
         Cmd::Config => win::config_gui::run()?,
         #[cfg(windows)]
@@ -375,4 +405,53 @@ fn pause_before_exit() {
     use std::io::BufRead;
     println!("按回车退出…");
     let _ = std::io::stdin().lock().read_line(&mut String::new());
+}
+
+/// GUI 子系统下标准句柄默认无效(println 会 panic):逐个检查,无效的挂到
+/// 父控制台(从终端跑:AttachConsole 成功,输出照常)或 NUL(双击:静默丢弃)。
+/// 管道/重定向启动时句柄本来就有效,不动(否则会顶掉调用方的捕获管道
+#[cfg(windows)]
+fn ensure_stdio() {
+    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Console::{
+        AttachConsole, GetStdHandle, SetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE,
+        STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    unsafe fn fix(std_id: u32, con_name: &[u16], access: u32, attached: bool) {
+        let cur = GetStdHandle(std_id);
+        if !cur.is_null() && cur != INVALID_HANDLE_VALUE {
+            return; // 管道/重定向:调用方给的,不能动
+        }
+        // 没挂在控制台上(双击)就写 NUL,保证 println 永不 panic
+        let name: Vec<u16> = if attached {
+            con_name.to_vec()
+        } else {
+            b"NUL\0".iter().map(|&b| b as u16).collect()
+        };
+        let h = CreateFileW(
+            name.as_ptr(),
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        );
+        if h != INVALID_HANDLE_VALUE {
+            SetStdHandle(std_id, h);
+        }
+    }
+    unsafe {
+        let attached = AttachConsole(ATTACH_PARENT_PROCESS) != 0;
+        let conout: &[u16] = &crate::win::wstr("CONOUT$");
+        fix(STD_OUTPUT_HANDLE, conout, GENERIC_WRITE, attached);
+        fix(STD_ERROR_HANDLE, conout, GENERIC_WRITE, attached);
+        if attached {
+            let conin: &[u16] = &crate::win::wstr("CONIN$");
+            fix(STD_INPUT_HANDLE, conin, GENERIC_READ, attached);
+        }
+    }
 }

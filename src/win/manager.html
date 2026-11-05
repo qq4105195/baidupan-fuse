@@ -1,0 +1,914 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>bdfs 管理中心</title>
+<style>
+/* v3 设计稿的 Windows 11 Fluent 令牌(浅/深双主题) */
+:root{
+  --bg:#f3f3f3;--nav:#f9f9f9;--card:#ffffff;--card2:#fafafa;
+  --stroke:#e3e3e3;--stroke2:#ececec;
+  --text:#1b1b1f;--muted:#616161;--faint:#8a8a8a;
+  --accent:#0067c0;--accent-h:#1975c5;--on-accent:#fff;--accent-soft:#eff6fc;
+  --ok:#0f7b0f;--ok-bg:#dff6dd;--warn:#9d5d00;--warn-bg:#fff4ce;--err:#c42b1c;--err-bg:#fde7e9;
+  --hover:#e9e9e9;--active-nav:#e9e9e9;
+  --shadow:0 1px 3px rgba(0,0,0,.05),0 4px 14px rgba(0,0,0,.03);
+  --r-card:8px;--r-ctl:4px;--r-pill:999px;
+}
+[data-theme=dark]{
+  --bg:#202020;--nav:#272727;--card:#2b2b2b;--card2:#303030;
+  --stroke:#3d3d3d;--stroke2:#333;
+  --text:#f3f3f3;--muted:#c8c8c8;--faint:#9a9a9a;
+  --accent:#4cc2ff;--accent-h:#6ccaff;--on-accent:#003356;--accent-soft:#00304d;
+  --ok:#6ccb5f;--ok-bg:#393d1b;--warn:#ffd335;--warn-bg:#4f4212;--err:#ff99a4;--err-bg:#5a1d24;
+  --hover:#363636;--active-nav:#363636;
+  --shadow:0 1px 3px rgba(0,0,0,.25);
+}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--text);overflow:hidden;
+  font:13px/1.55 "Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI",sans-serif;
+  -webkit-font-smoothing:antialiased}
+button,input,select{font:inherit;color:inherit}
+svg{flex-shrink:0}
+h1,h2,.display{font-family:"Segoe UI Variable Display","Segoe UI","Microsoft YaHei UI",sans-serif}
+.app{display:flex;height:100vh}
+.nav{width:250px;flex-shrink:0;padding:10px 8px;display:flex;flex-direction:column;
+  background:var(--nav);border-right:1px solid var(--stroke2)}
+.nav-label{font-size:11px;color:var(--faint);font-weight:700;letter-spacing:.6px;padding:14px 12px 5px}
+.nav-item{display:flex;align-items:center;gap:12px;width:100%;padding:0 12px;height:38px;border:0;
+  background:transparent;border-radius:5px;color:var(--text);text-align:left;cursor:pointer;margin:1px 0}
+.nav-item:hover{background:var(--hover)}
+.nav-item.active{background:var(--active-nav);font-weight:600}
+.nav-item .ic{width:18px;height:18px;color:var(--muted)}
+.nav-item.active .ic{color:var(--accent)}
+.nav-item .sub{font-size:11px;color:var(--faint);margin-left:auto}
+.nav-item.drivenav .logo{width:22px;height:22px;border-radius:5px;font-size:10px}
+.nav-bottom{margin-top:auto;padding-top:10px}
+.svc{border:1px solid var(--stroke);border-radius:var(--r-card);background:var(--card);
+  padding:11px 12px;margin:0 4px 8px}
+.svc-row{display:flex;align-items:center;gap:8px;font-size:12px;font-weight:600}
+.dot{width:7px;height:7px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 3px color-mix(in srgb,var(--ok) 18%,transparent)}
+.svc p{margin:5px 0 0;font-size:11px;color:var(--muted)}
+.vers{font-size:11px;color:var(--faint);padding:6px 12px;display:flex;justify-content:space-between;align-items:center}
+.content{flex:1;min-width:0;overflow:auto;padding:26px 36px 48px}
+.page{display:none;max-width:1020px;margin:0 auto;animation:fade .16s ease}
+.page.active{display:block}
+@keyframes fade{from{opacity:.4;transform:translateY(3px)}to{opacity:1;transform:none}}
+.page-head{margin-bottom:20px}
+h1{font-size:26px;font-weight:600;margin:0 0 4px;letter-spacing:-.3px}
+h2{font-size:16px;font-weight:600;margin:0}
+h3{font-size:13px;font-weight:600;margin:0}
+.subtitle{color:var(--muted);margin:0}
+.head-row{display:flex;align-items:flex-start;justify-content:space-between;gap:14px;flex-wrap:wrap}
+.card{background:var(--card);border:1px solid var(--stroke);border-radius:var(--r-card);box-shadow:var(--shadow)}
+.pad{padding:18px 20px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.stack>.card+.card{margin-top:14px}
+.btn{border:1px solid var(--stroke);background:var(--card);border-radius:var(--r-ctl);
+  padding:7px 13px;font-size:12.5px;font-weight:600;display:inline-flex;align-items:center;gap:7px;
+  cursor:pointer;transition:.12s}
+.btn:hover{background:var(--card2);border-color:var(--muted)}
+.btn.primary{background:var(--accent);border-color:transparent;color:var(--on-accent)}
+.btn.primary:hover{background:var(--accent-h);border-color:transparent}
+.btn.ghost{background:transparent;border-color:transparent}
+.btn.ghost:hover{background:var(--hover)}
+.btn.danger{color:var(--err)}
+.btn.sm{padding:4px 9px;font-size:11px}
+.btn:disabled{opacity:.45;cursor:default}
+.btn svg{width:15px;height:15px}
+.link{color:var(--accent);text-decoration:none;font-size:12px;font-weight:600;cursor:pointer}
+.link:hover{text-decoration:underline}
+.pill{display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border-radius:var(--r-pill);
+  font-size:11px;font-weight:600;white-space:nowrap}
+.pill::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
+.pill.ok{color:var(--ok);background:var(--ok-bg)}
+.pill.warn{color:var(--warn);background:var(--warn-bg)}
+.pill.err{color:var(--err);background:var(--err-bg)}
+.pill.off{color:var(--muted);background:color-mix(in srgb,var(--muted) 12%,transparent)}
+.bar{height:5px;border-radius:99px;background:color-mix(in srgb,var(--muted) 16%,transparent);overflow:hidden}
+.bar span{display:block;height:100%;border-radius:99px;background:var(--accent)}
+.kv{display:flex;justify-content:space-between;gap:12px;font-size:12px;padding:7px 0;align-items:center}
+.kv span{color:var(--muted)}.kv b{font-weight:600;text-align:right;word-break:break-all}
+.divider{height:1px;background:var(--stroke2);margin:14px 0}
+.field{display:grid;gap:5px;margin:12px 0}
+.field label{font-size:12px;font-weight:600;display:flex;align-items:center;gap:8px}
+.field input,.field select{padding:8px 10px;border:1px solid var(--stroke);
+  border-radius:var(--r-ctl);background:var(--card);outline:none;width:100%}
+.field input:focus{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
+.field .row{display:flex;gap:8px}
+.hint{font-size:11px;color:var(--faint)}
+.note{font-size:11.5px;color:var(--muted);background:var(--card2);border:1px solid var(--stroke2);
+  border-radius:6px;padding:9px 12px;display:flex;gap:9px;align-items:flex-start}
+.note svg{width:14px;height:14px;margin-top:1px;color:var(--accent)}
+.chip{display:inline-flex;align-items:center;gap:5px;font-size:10.5px;font-weight:650;color:var(--muted);
+  border:1px solid var(--stroke);border-radius:99px;padding:1px 8px;white-space:nowrap}
+.chip.have{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 45%,transparent)}
+.chip.todo{color:var(--warn);border-style:dashed}
+select.sel{padding:8px 10px;border:1px solid var(--stroke);border-radius:var(--r-ctl);background:var(--card)}
+input.search{padding:8px 12px 8px 32px;border:1px solid var(--stroke);border-radius:var(--r-ctl);
+  background:var(--card);outline:none;width:220px}
+.search-wrap{position:relative}
+.search-wrap svg{position:absolute;left:9px;top:50%;transform:translateY(-50%);width:15px;height:15px;color:var(--faint)}
+.switch{width:42px;height:22px;border:1px solid var(--muted);border-radius:99px;background:transparent;
+  padding:0;position:relative;cursor:pointer;transition:.15s;flex-shrink:0}
+.switch::after{content:"";position:absolute;top:50%;left:4px;transform:translateY(-50%);width:13px;height:13px;
+  border-radius:50%;background:var(--muted);transition:.15s}
+.switch.on{background:var(--accent);border-color:var(--accent)}
+.switch.on::after{left:24px;background:var(--on-accent)}
+.tabs{display:flex;gap:2px;border-bottom:1px solid var(--stroke);margin-bottom:14px;flex-wrap:wrap}
+.tab{border:0;background:transparent;padding:9px 13px;font-size:12.5px;font-weight:600;color:var(--muted);
+  border-bottom:2px solid transparent;margin-bottom:-1px;cursor:pointer}
+.tab:hover{color:var(--text)}
+.tab.active{color:var(--accent);border-color:var(--accent)}
+.empty{padding:36px 20px;text-align:center;color:var(--faint);font-size:12px}
+.toast{position:fixed;bottom:24px;right:28px;background:color-mix(in srgb,var(--text) 92%,#000);
+  color:var(--bg);padding:11px 16px;border-radius:var(--r-card);font-size:12.5px;
+  box-shadow:0 8px 24px rgba(0,0,0,.22);opacity:0;transform:translateY(8px);transition:.2s;
+  pointer-events:none;z-index:60;max-width:420px}
+.toast.show{opacity:1;transform:none}
+.plogo{width:40px;height:40px;border-radius:8px;display:grid;place-items:center;flex-shrink:0;
+  color:#fff;font-size:17px;font-weight:750;background:var(--pc,var(--accent))}
+.drive-card{padding:18px 20px}
+.dc-top{display:flex;align-items:center;gap:13px}
+.dc-title{flex:1;min-width:0}.dc-title b{display:block;font-size:13.5px}
+.dc-title small{color:var(--muted);font-size:11.5px}
+.dc-quota{margin:13px 0 4px}
+.dc-quota .bar{margin-top:7px}
+.attn{margin-top:11px;font-size:12px;color:var(--warn);background:var(--warn-bg);
+  border-radius:6px;padding:8px 11px;display:flex;gap:8px;align-items:flex-start}
+.attn svg{width:14px;height:14px;margin-top:1px}
+.dc-actions{display:flex;gap:8px;margin-top:14px;flex-wrap:wrap}
+.dc-last{margin-top:12px;font-size:11.5px;color:var(--faint)}
+.hero{display:flex;align-items:center;gap:16px;padding:20px 22px;margin-bottom:14px;flex-wrap:wrap}
+.hero .plogo{width:56px;height:56px;font-size:23px}
+.hero h2{font-size:19px}
+.hero .meta{font-size:12px;color:var(--muted);margin-top:3px;word-break:break-all}
+.hero .pills{display:flex;gap:8px;margin-top:9px;flex-wrap:wrap}
+.hero .acts{margin-left:auto;display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end}
+.backlink{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);
+  text-decoration:none;margin-bottom:10px}
+.backlink:hover{color:var(--text)}
+.section-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:13px;gap:10px;flex-wrap:wrap}
+.act-rows{display:flex;flex-direction:column}
+.act{display:flex;align-items:center;gap:12px;padding:10px 0;border-bottom:1px solid var(--stroke2);font-size:12px}
+.act:last-child{border:0}
+.act .ic{width:30px;height:30px;border-radius:6px;background:var(--accent-soft);color:var(--accent);
+  display:grid;place-items:center;flex-shrink:0}
+.act .ic svg{width:15px;height:15px}
+.act .tx{flex:1;min-width:0}.act .tx b{display:block;font-size:12px}.act .tx small{color:var(--muted);font-size:11px}
+.danger-zone{border-color:color-mix(in srgb,var(--err) 30%,transparent)}
+.danger-zone h3{color:var(--err)}
+.sel-row{display:flex;align-items:center;gap:11px;padding:10px 2px;border-bottom:1px solid var(--stroke2);font-size:12.5px}
+.sel-row:last-child{border:0}
+.ckbox{width:16px;height:16px;border:1.5px solid var(--muted);border-radius:3px;cursor:pointer;flex-shrink:0;position:relative}
+.ckbox.on{background:var(--accent);border-color:var(--accent)}
+.ckbox.on::after{content:"✓";position:absolute;inset:0;display:grid;place-items:center;
+  color:var(--on-accent);font-size:11px;font-weight:800}
+.sel-row small{color:var(--faint);font-size:11px;margin-left:auto}
+.stat-row{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-bottom:14px}
+.stat{padding:15px 18px}
+.stat .lab{font-size:11.5px;color:var(--muted)}
+.stat .val{font-size:24px;font-weight:650;margin-top:8px;font-family:"Segoe UI Variable Display",sans-serif}
+.stat .sub2{font-size:11px;color:var(--faint);margin-top:2px}
+.trow{display:flex;align-items:center;gap:12px;padding:13px 4px;border-bottom:1px solid var(--stroke2)}
+.trow:last-child{border:0}
+.trow .fic{width:34px;height:34px;border-radius:6px;background:var(--card2);border:1px solid var(--stroke2);
+  display:grid;place-items:center;color:var(--muted)}
+.trow .fic svg{width:16px;height:16px}
+.trow .tx{flex:1;min-width:0}
+.trow .tx b{display:block;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.trow .tx small{color:var(--muted);font-size:11px}
+.trow .pcol{width:170px}.trow .pcol .bar{margin-top:5px}
+.trow .num{font-size:11px;color:var(--muted);width:84px;text-align:right;white-space:nowrap}
+.trow .ops{display:flex;gap:5px}
+.lrow{display:grid;grid-template-columns:96px 56px 1fr;gap:12px;padding:9px 4px;
+  border-bottom:1px solid var(--stroke2);font-size:12px;align-items:baseline}
+.lrow:last-child{border:0}
+.lrow .t{color:var(--faint);font-size:11px}
+.lrow .lv{font-weight:650;font-size:11px}
+.lv.info{color:var(--accent)}.lv.warn{color:var(--warn)}.lv.error{color:var(--err)}
+.lrow .dr{color:var(--faint);font-size:11px;margin-left:8px}
+.toolbar{display:flex;gap:9px;align-items:center;flex-wrap:wrap;margin-bottom:13px}
+.set-row{display:flex;align-items:center;gap:18px;padding:14px 0;border-bottom:1px solid var(--stroke2)}
+.set-row:last-child{border:0}
+.set-row .tx{flex:1}.set-row .tx b{font-size:12.5px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.set-row .tx p{margin:3px 0 0;font-size:11.5px;color:var(--muted)}
+.overlay{position:fixed;inset:0;background:rgba(20,20,20,.45);display:none;align-items:center;
+  justify-content:center;z-index:40;padding:24px}
+.overlay.show{display:flex}
+.wiz{width:680px;max-width:100%;background:var(--bg);border:1px solid var(--stroke);
+  border-radius:12px;box-shadow:0 28px 90px rgba(0,0,0,.35);overflow:hidden;animation:pop .18s ease;
+  max-height:92vh;display:flex;flex-direction:column}
+@keyframes pop{from{opacity:0;transform:scale(.97) translateY(6px)}to{opacity:1;transform:none}}
+.wiz-title{height:40px;display:flex;align-items:center;border-bottom:1px solid var(--stroke2);
+  background:var(--nav);padding-left:14px;font-size:12px;font-weight:600;flex-shrink:0}
+.wiz-title .x{margin-left:auto;height:100%;width:42px;border:0;background:transparent;color:var(--muted);cursor:pointer}
+.wiz-title .x:hover{background:#c42b1c;color:#fff}
+.wiz-body{padding:26px 34px;overflow:auto}
+.wiz-steps{display:flex;gap:6px;padding:0 34px 14px;margin-top:-6px}
+.wdot{width:26px;height:4px;border-radius:99px;background:var(--stroke)}
+.wdot.on{background:var(--accent)}
+.wiz-foot{display:flex;justify-content:space-between;align-items:center;padding:14px 34px 20px;gap:10px;flex-shrink:0}
+.prov-opts{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:16px}
+.popt{padding:14px;border:1px solid var(--stroke);border-radius:8px;background:var(--card);
+  text-align:left;display:flex;gap:12px;align-items:center;cursor:pointer}
+.popt:hover{border-color:var(--accent)}
+.popt.sel{border-color:var(--accent);background:var(--accent-soft)}
+.popt.dis{opacity:.55;cursor:default}
+.popt.dis:hover{border-color:var(--stroke)}
+.popt .plogo{width:38px;height:38px;font-size:15px}
+.popt b{display:block;font-size:12.5px}.popt small{color:var(--muted);font-size:11px;display:block;margin-top:1px}
+.edu{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;margin-top:16px}
+.edu>div{border:1px solid var(--stroke);border-radius:8px;padding:14px;background:var(--card)}
+.edu .ic{width:32px;height:32px;border-radius:7px;background:var(--accent-soft);color:var(--accent);
+  display:grid;place-items:center;margin-bottom:9px}
+.edu .ic svg{width:16px;height:16px}
+.edu b{font-size:12px;display:block}.edu small{font-size:11px;color:var(--muted)}
+.err-text{color:var(--err);font-size:12px;margin-top:8px;display:none}
+.err-text.show{display:block}
+.busy{display:inline-flex;align-items:center;gap:8px;font-size:12px;color:var(--muted)}
+.busy .spin{width:13px;height:13px;border:2px solid var(--stroke);border-top-color:var(--accent);
+  border-radius:50%;animation:sp 0.9s linear infinite}
+@keyframes sp{to{transform:rotate(360deg)}}
+@media(max-width:860px){.nav{width:64px}.nav-item span:not(.ic),.nav-label,.nav-item .sub,.svc p,.vers span:first-child{display:none}
+.nav-item{justify-content:center;padding:0}.grid2{grid-template-columns:1fr}.stat-row{grid-template-columns:1fr 1fr 1fr}
+.edu{grid-template-columns:1fr}.prov-opts{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="nav">
+    <div class="nav-label">工作区</div>
+    <button class="nav-item active" data-nav="overview"><span class="ic" data-ic="home"></span><span>总览</span></button>
+    <div id="driveNav"></div>
+    <button class="nav-item add" onclick="openWizard('add')"><span class="ic" data-ic="plus"></span><span>添加网盘…</span></button>
+    <div class="nav-label">活动</div>
+    <button class="nav-item" data-nav="transfers"><span class="ic" data-ic="swap"></span><span>传输</span><span class="sub" id="navTf">0</span></button>
+    <button class="nav-item" data-nav="logs"><span class="ic" data-ic="list"></span><span>日志</span></button>
+    <div class="nav-label">系统</div>
+    <button class="nav-item" data-nav="settings"><span class="ic" data-ic="sliders"></span><span>设置</span></button>
+    <div class="nav-bottom">
+      <div class="svc"><div class="svc-row"><span class="dot"></span>后台服务运行中</div>
+        <p id="svcNote">托盘常驻 · 关闭窗口不影响同步</p></div>
+      <div class="vers"><span id="versTxt">bdfs</span><button class="btn ghost sm" id="themeBtn" onclick="cycleTheme()">◐</button></div>
+    </div>
+  </aside>
+  <main class="content" id="content">
+    <section class="page active" id="page-overview">
+      <div class="page-head head-row">
+        <div><h1>总览</h1><p class="subtitle" id="ovSub">加载中…</p></div>
+        <button class="btn primary" onclick="openWizard('add')"><span data-ic="plus"></span>添加网盘</button>
+      </div>
+      <div class="grid2" id="ovDrives"></div>
+      <div class="grid2" style="margin-top:14px">
+        <div class="stack">
+          <div class="card pad"><div class="section-head"><h2>正在传输</h2></div><div id="ovRunning"></div></div>
+          <div class="card pad"><div class="section-head"><h2>最近事件</h2><a class="link" data-nav-go="logs">日志 →</a></div><div class="act-rows" id="ovEvents"></div></div>
+        </div>
+        <div class="stack">
+          <div class="card pad"><div class="section-head"><h2>在资源管理器中使用</h2></div>
+            <div class="act-rows">
+              <div class="act"><div class="ic">☁</div><div class="tx"><b>云图标 = 还没占磁盘</b><small>文件列表即时可见,内容按需拉取</small></div></div>
+              <div class="act"><div class="ic">↓</div><div class="tx"><b>双击 = 按需下载</b><small>整文件水合后打开,进度在系统弹窗</small></div></div>
+              <div class="act"><div class="ic">⊕</div><div class="tx"><b>右键「始终保留在此设备」</b><small>后台全量落地(绿勾);「释放空间」可逆</small></div></div>
+              <div class="act"><div class="ic">↑</div><div class="tx"><b>拖入 / 修改 = 自动回传</b><small>~2s 防抖起传,失败自动退避重试</small></div></div>
+            </div></div>
+          <div class="card pad"><div class="section-head"><h2>服务状态</h2><span class="pill ok" data-role="svcpill">正常</span></div>
+            <div class="kv"><span>托盘进程</span><b data-role="tray">—</b></div>
+            <div class="kv" style="align-items:center"><span>开机自动启动</span>
+              <button class="switch" id="asSwitch" onclick="toggleAutostart()" style="margin-left:auto"></button></div>
+            <div class="kv"><span>配置目录</span><b style="font-size:11px" id="cfgDir">—</b></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="page" id="page-transfers">
+      <div class="page-head head-row">
+        <div><h1>传输</h1><p class="subtitle">按需下载(水合)与本地改动回传,自动调度。</p></div>
+        <button class="btn" onclick="devStub()">Ⅱ 全部暂停 <span class="chip todo">○</span></button>
+      </div>
+      <div class="stat-row">
+        <div class="card stat"><div class="lab">进行中</div><div class="val" id="tActive">0</div><div class="sub2" id="tSpeed">—</div></div>
+        <div class="card stat"><div class="lab">最近完成</div><div class="val" id="tDone">0</div><div class="sub2">保留最近 20 条</div></div>
+        <div class="card stat"><div class="lab">失败重试中</div><div class="val" id="tFail">0</div><div class="sub2">自动退避,无需干预</div></div>
+      </div>
+      <div class="card pad">
+        <div class="tabs" id="tTabs">
+          <button class="tab active" data-tab="active">进行中</button>
+          <button class="tab" data-tab="recent">已完成</button>
+          <button class="tab" data-tab="failed">失败 / 重试</button>
+        </div>
+        <div class="toolbar">
+          <div class="search-wrap"><span data-ic="search"></span><input class="search" id="tSearch" placeholder="搜索文件名…"></div>
+          <select class="sel" id="tDrive"></select>
+        </div>
+        <div id="tRows"></div>
+        <div class="note" style="margin-top:14px"><span data-ic="info"></span>
+          <div>水合下载由资源管理器按需触发,上传为本地改动自动回传。失败任务按 30s → 1h 自动退避,重启进程会脏扫补传。任务级暂停 / 取消 / 排队已按设计呈现,实现在路线图中 <span class="chip todo">○</span>。</div></div>
+      </div>
+    </section>
+
+    <section class="page" id="page-logs">
+      <div class="page-head head-row">
+        <div><h1>日志</h1><p class="subtitle">双盘同步进程与托盘的合并日志(tracing)。</p></div>
+        <div style="display:flex;gap:8px">
+          <button class="btn" onclick="toast('已打开配置目录(日志文件在 baidupan-fuse 下)');rpc('open',{path:__CFGDIR})">打开日志目录</button>
+          <button class="btn" onclick="loadLogs()">↻ 刷新</button>
+        </div>
+      </div>
+      <div class="card pad">
+        <div class="toolbar">
+          <select class="sel" id="lLevel"><option value="all">全部级别</option><option value="INFO">信息</option><option value="WARN">警告</option><option value="ERROR">错误</option></select>
+          <select class="sel" id="lDrive"><option value="all">所有来源</option></select>
+        </div>
+        <div id="lRows"><div class="empty">加载中…</div></div>
+      </div>
+    </section>
+
+    <section class="page" id="page-settings">
+      <div class="page-head">
+        <h1>设置</h1>
+        <p class="subtitle">全局行为,对所有网盘生效;各盘独立参数在盘详情页。<span class="chip have">● 已实现</span> <span class="chip todo">○ 需开发</span></p>
+      </div>
+      <div class="stack">
+        <div class="card pad"><div class="section-head"><h2>常规</h2></div>
+          <div class="set-row"><div class="tx"><b>开机自动启动 <span class="chip have">●</span></b><p>登录 Windows 后静默启动托盘并自动同步所有已登录网盘(注册表 Run 键)</p></div>
+            <button class="switch" id="asSwitch2" onclick="toggleAutostart()"></button></div>
+          <div class="set-row"><div class="tx"><b>主题 <span class="chip have">●</span></b><p>跟随系统 / 浅色 / 深色(右上角 ◐ 快速切换)</p></div>
+            <select class="sel" style="width:150px" id="themeSel" onchange="setTheme(this.value)"><option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select></div>
+          <div class="set-row"><div class="tx"><b>关闭窗口</b><p>关闭本窗口只关窗口,托盘与同步不受影响;完全退出请用托盘菜单</p></div>
+            <span class="pill off">关闭 = 仅窗口</span></div>
+        </div>
+        <div class="card pad"><div class="section-head"><h2>传输与带宽</h2></div>
+          <div class="set-row"><div class="tx"><b>上传限速 <span class="chip todo">○</span></b><p>回传网盘的最大速度,0 = 不限</p></div>
+            <div style="display:flex;gap:6px;align-items:center"><input class="sel" style="width:80px;text-align:center" value="0" onchange="devStub()"><span class="hint">KB/s</span></div></div>
+          <div class="set-row"><div class="tx"><b>下载限速 <span class="chip todo">○</span></b><p>水合下载的最大速度,0 = 不限</p></div>
+            <div style="display:flex;gap:6px;align-items:center"><input class="sel" style="width:80px;text-align:center" value="0" onchange="devStub()"><span class="hint">KB/s</span></div></div>
+          <div class="set-row"><div class="tx"><b>同时传输任务数 <span class="chip todo">○</span></b><p>水合并发现为固定 3,开放为可调</p></div>
+            <select class="sel" style="width:90px" onchange="devStub()"><option>3</option><option>2</option><option>4</option><option>6</option></select></div>
+          <div class="set-row"><div class="tx"><b>传输记录 <span class="chip have">●</span></b><p>清理各盘 progress 文件(进行中 + 最近 20 条)</p></div>
+            <button class="btn" onclick="clearProgress()">清理</button></div>
+        </div>
+        <div class="card pad"><div class="section-head"><h2>关于</h2></div>
+          <div class="kv"><span>版本</span><b id="abVer">—</b></div>
+          <div class="kv"><span>配置目录</span><b style="font-size:11px" id="abDir">—</b></div>
+          <div class="kv"><span>已接入网盘</span><b>百度网盘 · 联通云盘(WebDAV / 阿里云盘在路线图)</b></div>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- 登录 / 添加网盘向导 -->
+<div class="overlay" id="wizOverlay">
+  <div class="wiz">
+    <div class="wiz-title">bdfs · <span id="wizMode">添加网盘</span><div class="x" onclick="closeWizard()">✕</div></div>
+    <div class="wiz-steps" id="wizSteps"></div>
+    <div class="wiz-body" id="wizBody"></div>
+    <div class="wiz-foot" id="wizFoot"></div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+/* ================= 图标 ================= */
+const I={
+ home:'<path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z"/>',
+ cloud:'<path d="M17.5 19a4.5 4.5 0 1 0-.42-8.98 6 6 0 1 0-11.06 3.1A3.5 3.5 0 0 0 6.5 19z"/>',
+ swap:'<path d="M8 3v14m0 0-3.5-3.5M8 17l3.5-3.5M16 21V7m0 0-3.5 3.5M16 7l3.5 3.5"/>',
+ list:'<path d="M8 6h13M8 12h13M8 18h13M3.5 6h.01M3.5 12h.01M3.5 18h.01"/>',
+ sliders:'<path d="M4 7h16M4 17h16"/><circle cx="14" cy="7" r="2.4" fill="var(--card)"/><circle cx="9" cy="17" r="2.4" fill="var(--card)"/>',
+ plus:'<path d="M12 5v14M5 12h14"/>',
+ folder:'<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+ pause:'<path d="M9 5v14M15 5v14"/>',
+ play:'<path d="M7.5 5.2 18 12 7.5 18.8z"/>',
+ alert:'<path d="M12 3.5 2.8 19.5h18.4zM12 10v4m0 2.8h.01"/>',
+ check:'<path d="m4.5 12.5 5 5L19.5 6.5"/>',
+ doc:'<path d="M6 3h8l4 4v14H6zM14 3v4h4M9.5 13h5M9.5 16.5h5"/>',
+ refresh:'<path d="M20 12a8 8 0 1 1-2.4-5.7M20 3.5V8h-4.5"/>',
+ search:'<circle cx="11" cy="11" r="6"/><path d="m20 20-4.3-4.3"/>',
+ info:'<circle cx="12" cy="12" r="8.6"/><path d="M12 8h.01M12 11.5V16"/>',
+ key:'<circle cx="8" cy="14" r="4"/><path d="m11 11 8-8m-3 0h3v3"/>',
+ x:'<path d="M5 5l14 14M19 5 5 19"/>',
+ clock:'<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>',
+ down:'<path d="M12 4v14m0 0-5-5m5 5 5-5"/>',
+ up:'<path d="M12 20V6m0 0-5 5m5-5 5 5"/>'
+};
+function ic(n,s=18){return `<svg width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${I[n]||''}</svg>`}
+document.querySelectorAll('[data-ic]').forEach(e=>e.innerHTML=ic(e.dataset.ic));
+
+/* ================= RPC 桥 ================= */
+let __SEQ=0;const __PENDING={};
+function rpc(cmd,data){return new Promise((res,rej)=>{
+  const id=++__SEQ;__PENDING[id]={res,rej};
+  window.ipc.postMessage(JSON.stringify({id,cmd,data:data||{}}))})}
+window.__bridge=function(msg){const m=(typeof msg==='string')?JSON.parse(msg):msg;
+  const p=__PENDING[m.id];if(!p)return;delete __PENDING[m.id];
+  if(m.ok)p.res(m.result);else p.rej(new Error(m.error||'操作失败'))};
+function dName(id){const d=S?.drives.find(x=>x.id===id);return d?d.name:'系统'}
+
+/* ================= 全局状态 ================= */
+let S=null,LOGS=null,ACCOUNT={},LS_CACHE={},QLOADING={},LSLOADING={},page='overview',tTab='active',wStep=0,wProv=null,wMode='add';
+let __CFGDIR='';
+
+function toast(msg){const t=document.getElementById('toast');t.textContent=msg;t.classList.add('show');
+  clearTimeout(window._tt);window._tt=setTimeout(()=>t.classList.remove('show'),3000)}
+function devStub(){toast('该能力已按设计呈现,实现在路线图中(○ 需开发)')}
+
+/* ================= 主题 ================= */
+function applyTheme(theme){const dark=theme==='dark'||(theme==='system'&&matchMedia('(prefers-color-scheme: dark)').matches);
+  document.documentElement.dataset.theme=dark?'dark':'light'}
+function cycleTheme(){const cur=S?.theme||'system';
+  const next=cur==='system'?'light':cur==='light'?'dark':'system';
+  setTheme(next)}
+function setTheme(t){if(S)S.theme=t;applyTheme(t);
+  document.getElementById('themeSel').value=t;
+  rpc('set_theme',{theme:t}).catch(()=>{})}
+
+/* ================= 导航 ================= */
+function pill(st){return st==='running'?'<span class="pill ok">运行中</span>':st==='attention'?'<span class="pill warn">需关注</span>':'<span class="pill off">未运行</span>'}
+function renderNav(){
+  document.getElementById('driveNav').innerHTML=(S?.drives||[]).map(d=>`
+   <button class="nav-item drivenav" data-nav="drive:${d.id}">
+     <span class="logo plogo" style="--pc:${d.color}">${d.short}</span>
+     <span>${d.name}</span>
+     <span class="sub">${d.creds?(d.running?'●':d.attention?'▲':'Ⅱ'):'✕'}</span>
+   </button>`).join('');
+  document.querySelectorAll('.nav-item[data-nav]').forEach(n=>{
+    n.classList.toggle('active',n.dataset.nav===page);n.onclick=()=>openPage(n.dataset.nav)})}
+function openPage(p){page=p;
+  if(p.startsWith('drive:')){ensurePage(p);renderDetail(p.slice(6))}
+  document.querySelectorAll('.page').forEach(x=>x.classList.remove('active'));
+  const el=document.getElementById('page-'+p.replace(':','-'));
+  if(el)el.classList.add('active');
+  document.querySelectorAll('.nav-item[data-nav]').forEach(n=>n.classList.toggle('active',n.dataset.nav===p));
+  if(p==='overview')renderOverview();
+  if(p==='transfers')renderTransfers();
+  if(p==='logs')loadLogs()}
+function ensurePage(p){const elId='page-'+p.replace(':','-');
+  if(!document.getElementById(elId)){
+    const s=document.createElement('section');s.className='page';s.id=elId;
+    document.getElementById('content').appendChild(s)}}
+document.addEventListener('click',e=>{const g=e.target.closest('[data-nav-go]');if(g)openPage(g.dataset.navGo)});
+
+/* ================= 总览 ================= */
+function renderOverview(){
+  if(!S)return;
+  const on=S.drives.filter(d=>d.running).length;
+  document.getElementById('ovSub').textContent=`${S.drives.filter(d=>d.creds).length} 个网盘已登录 · ${on} 个同步中 · 改动自动双向同步`;
+  document.getElementById('ovDrives').innerHTML=S.drives.map(d=>{
+    const q=ACCOUNT[d.id];
+    return `<div class="card drive-card">
+     <div class="dc-top"><div class="plogo" style="--pc:${d.color}">${d.short}</div>
+       <div class="dc-title"><b>${d.name}</b><small>${q?esc(q.account):(d.creds?'已登录':'未登录')}</small></div>
+       ${d.creds?pill(d.running?'running':d.attention?'attention':'off'):'<span class="pill off">未登录</span>'}</div>
+     ${q?`<div class="dc-quota"><div style="display:flex;justify-content:space-between;font-size:11.5px">
+       <span style="color:var(--muted)">云端已用</span><b>${q.used_gb.toFixed(1)} GB / ${q.total_gb.toFixed(1)} GB</b></div>
+       <div class="bar"><span style="width:${Math.min(100,q.used_gb/q.total_gb*100).toFixed(1)}%;background:${d.color}"></span></div></div>`:''}
+     ${d.attention?`<div class="attn">${ic('alert',14)}<div>${d.attention}</div></div>`:''}
+     <div class="dc-actions">
+       <button class="btn" ${d.creds?'':'disabled'} onclick="rpc('open',{path:__st('${d.id}').settings.sync_root}).catch(()=>toast('目录不存在'))">${ic('folder',15)}打开文件夹</button>
+       <button class="btn" ${d.creds?'':'disabled'} onclick="toggleSync('${d.id}')">${d.running?ic('pause',15)+' 暂停同步':ic('play',15)+' 启动同步'}</button>
+       <button class="btn ghost" ${d.creds?'':'disabled'} onclick="openPage('drive:${d.id}')">管理 →</button>
+     </div>
+     ${lastEventHtml(d)}
+   </div>`}).join('')||'<div class="card empty">还没有登录任何网盘 —— 点右上角「添加网盘」开始</div>';
+  // 服务状态
+  document.querySelector('[data-role=tray]').textContent=S.tray_running?'运行中(管理本窗口与同步)':'未运行(启动它:bdfs tray 或桌面快捷方式)';
+  const svcpill=document.querySelector('[data-role=svcpill]');
+  if(svcpill){svcpill.className='pill '+(S.tray_running?'ok':'warn');
+    svcpill.textContent=S.tray_running?'正常':'托盘未运行'}
+  document.getElementById('cfgDir').textContent=S.config_dir;__CFGDIR=S.config_dir;
+  document.getElementById('asSwitch').classList.toggle('on',S.autostart);
+  document.getElementById('asSwitch2').classList.toggle('on',S.autostart);
+  document.getElementById('versTxt').textContent='bdfs '+S.version;
+  document.getElementById('abVer').textContent='bdfs '+S.version+'(windows-cldapi)';
+  document.getElementById('abDir').textContent=S.config_dir;
+  document.getElementById('svcNote').textContent=S.tray_running?'托盘常驻 · 双盘同步 · 关闭窗口不影响同步':'托盘未运行:同步由控制台/本窗口直接管理';
+  // 正在传输(全部盘)
+  const run=allRunning();
+  document.getElementById('ovRunning').innerHTML=run.slice(0,4).map(t=>`
+   <div class="trow"><div class="fic">${ic(t.kind.startsWith('下载')?'down':'up',16)}</div>
+     <div class="tx"><b>${esc(t.path)}</b><small>${dName(t.drive)} · ${t.kind}</small></div>
+     <div class="pcol"><div class="bar"><span style="width:${(t.done/Math.max(1,t.total)*100).toFixed(0)}%"></span></div></div>
+     <div class="num">${speedOf(t)}<br>${(t.done/Math.max(1,t.total)*100).toFixed(0)}%</div></div>`).join('')||'<div class="empty">当前没有进行中的传输</div>';
+  // 最近事件 = 各盘 progress 的最近完成记录
+  document.getElementById('ovEvents').innerHTML=allRecent().slice(0,4).map(r=>`
+   <div class="act"><div class="ic" style="${r.ok?'':'background:var(--err-bg);color:var(--err)'}">${r.ok?'✓':'✕'}</div>
+     <div class="tx"><b>${esc(r.kind)}:${esc(r.path)}</b><small>${dName(r.drive)} · ${(r.bytes/1e6).toFixed(1)}MB · ${(r.ms/1000).toFixed(1)}s</small></div>
+     <span class="pill ${r.ok?'ok':'err'}">${r.ok?'完成':'失败'}</span></div>`).join('')||'<div class="empty">还没有传输记录</div>';
+}
+function allRunning(){const out=[];(S?.drives||[]).forEach(d=>(d.progress?.running||[]).forEach(t=>out.push({...t,drive:d.id})));return out}
+function allRecent(){const out=[];(S?.drives||[]).forEach(d=>(d.progress?.recent||[]).forEach(t=>out.push({...t,drive:d.id})));return out}
+function speedOf(t){const secs=Math.max(0.5,(Date.now()-(t.started_ms||Date.now()))/1000);
+  return (t.done/secs/1e6).toFixed(1)+' MB/s'}
+function lastEventHtml(d){const r=d.progress?.recent?.[0];
+  if(!r)return '<div class="dc-last">还没有传输记录</div>';
+  const ago=r.ms?`${(r.ms/1000).toFixed(0)}s 内 ${r.ok?'完成':'失败'}`:'';
+  return `<div class="dc-last">${r.ok?'✓':'✕'} ${esc(r.kind)}:${esc(r.path)}(${ago})</div>`}
+function __st(id){return S.drives.find(x=>x.id===id)}
+function esc(s){return String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
+async function toggleSync(id){
+  try{const r=await rpc('toggle',{kind:id});toast(r.msg||'已切换');
+    await poll()}catch(e){toast(e.message)}}
+async function toggleAutostart(){try{
+  const r=await rpc('autostart',{on:!S.autostart});S.autostart=!S.autostart;
+  document.getElementById('asSwitch').classList.toggle('on',S.autostart);
+  document.getElementById('asSwitch2').classList.toggle('on',S.autostart);
+  toast(r.msg||'已切换')}catch(e){toast(e.message)}}
+async function clearProgress(){try{await rpc('clear_progress',{});toast('已清理传输记录');await poll()}catch(e){toast(e.message)}}
+
+/* ================= 盘详情 ================= */
+function renderDetail(id){
+  const d=__st(id);if(!d)return;
+  const el=document.getElementById('page-drive-'+id);
+  if(!el)return;
+  el.innerHTML=`
+  <a class="backlink" data-nav-go="overview">← 返回总览</a>
+  <div class="card hero">
+    <div class="plogo" style="--pc:${d.color}">${d.short}</div>
+    <div><h2>${d.name}</h2><div class="meta">${d.settings.sync_root} → 远端 ${esc(d.settings.root)}</div>
+      <div class="pills" data-role="pills">${detailPills(d)}</div></div>
+    <div class="acts">
+      <button class="btn" onclick="rpc('open',{path:__st('${d.id}').settings.sync_root}).catch(()=>toast('目录不存在'))">${ic('folder',15)}打开文件夹</button>
+      <button class="btn" data-role="toggle" onclick="toggleSync('${d.id}')">${d.running?ic('pause',15)+'暂停':ic('play',15)+'启动'}</button>
+      <button class="btn" data-role="refresh" onclick="refreshRemote('${d.id}',this)">${ic('refresh',15)}刷新远端</button>
+      <button class="btn" onclick="openWizard('add','${d.id}')">${ic('key',15)}重新授权</button>
+    </div>
+  </div>
+  ${d.attention?`<div class="card pad" style="margin-bottom:14px;border-color:color-mix(in srgb,var(--warn) 40%,transparent)">
+    <div class="section-head"><h3 style="color:var(--warn)">需要关注</h3>
+      <button class="btn sm" onclick="devStub()">${ic('refresh',13)}立即重试 <span class="chip todo">○</span></button></div>
+    <div style="font-size:12.5px">${d.attention}</div></div>`:''}
+  <div class="grid2" style="margin-bottom:14px">
+    <div class="card pad">
+      <div class="section-head"><h2>云端存储</h2>
+        <button class="btn sm" data-role="verify" onclick="forceQuota('${d.id}')">${ic('refresh',13)}刷新容量</button></div>
+      <div data-role="quota">${quotaInitHtml(d)}</div>
+    </div>
+    <div class="card pad">
+      <div class="section-head"><h2>同步引擎</h2><span data-role="pill2">${pill(d.running?'running':'off')}</span></div>
+      <div class="kv"><span>运行状态</span><b data-role="runline">${d.running?'运行中':'未运行'}</b></div>
+      <div class="kv"><span>同步根注册</span><b>${d.registered?'已注册(Explorer 侧边栏可见)':'未注册(启动同步时自动注册)'}</b></div>
+      <div class="kv"><span>日志</span><b style="font-size:11px">${esc(S.config_dir)}\\sync-${d.id}.log</b></div>
+      <div style="margin-top:8px"><button class="btn" onclick="rpc('open',{path:__CFGDIR})">${ic('doc',15)}打开配置目录</button></div>
+    </div>
+  </div>
+  <div class="card pad" style="margin-bottom:14px">
+    <div class="section-head"><h2>同步配置</h2><span class="hint">保存后托盘自动重启同步生效(约 2s)</span></div>
+    <div class="grid2">
+      <div class="field"><label>本地同步根目录</label><div class="row"><input id="fRoot" value="${esc(d.settings.sync_root)}"><button class="btn" onclick="devStub()">浏览…</button></div></div>
+      <div class="field"><label>远端根目录</label><input id="fRemote" value="${esc(d.settings.root)}">
+        <span class="hint">${d.id==='baidu'?'未过审应用只能访问 /apps/<应用名>;挂全盘填 /':''}</span></div>
+      <div class="field"><label>目录缓存(秒)</label><input id="fDirTtl" value="${d.settings.dir_ttl}"><span class="hint">Explorer 连片查询元数据,别调太小</span></div>
+      <div class="field"><label>直链缓存(秒)</label><input id="fLinkTtl" value="${d.settings.dlink_ttl}"></div>
+    </div>
+    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px">
+      <button class="btn primary" onclick="saveSettings('${d.id}')">${ic('check',15)}保存</button>
+    </div>
+  </div>
+  <div class="grid2" style="margin-bottom:14px">
+    <div class="card pad">
+      <div class="section-head"><h2>选择性同步</h2><span class="chip todo">○</span>
+        <button class="btn sm" data-role="ls" onclick="loadRemoteDirs('${d.id}')">${ic('refresh',13)}加载远端目录</button></div>
+      <p class="hint" style="margin:0 0 4px">设计能力:不勾选的远端目录不出现在本地文件夹。</p>
+      <div data-role="lslist" style="margin-top:6px"><div class="hint">点击右上角加载(会调用一次列目录 API)</div></div>
+    </div>
+    <div class="card pad">
+      <div class="section-head"><h2>高级</h2></div>
+      <div class="field"><label>冲突策略 <span class="chip todo">○</span></label>
+        <select onchange="devStub()"><option>保留双方副本(默认)</option><option>本地优先</option><option>远端优先</option></select></div>
+      <div class="field"><label>忽略文件模式 <span class="chip todo">○</span></label>
+        <input placeholder="*.tmp;~$*" onchange="devStub()"><span class="hint">匹配的本地文件变更不回传</span></div>
+      <div class="field"><label>检查远端变更 <span class="chip todo">○</span></label>
+        <select onchange="devStub()"><option>每 15 分钟</option><option>每小时</option><option>关闭(手动刷新)</option></select>
+        <span class="hint">补当前边界:已展开目录不会自动刷新</span></div>
+    </div>
+  </div>
+  <div class="card pad" style="margin-bottom:14px">
+    <div class="section-head"><h2>最近传输</h2><a class="link" data-nav-go="transfers">全部 →</a></div>
+    <div data-role="mini">${miniTransfers(d)}</div>
+  </div>
+  <div class="card pad danger-zone">
+    <div class="section-head"><h2>移除</h2></div>
+    <div class="set-row"><div class="tx"><b>注销登录</b><p>删除本地凭据,云端文件不受影响;托盘会停止该盘同步</p></div>
+      <button class="btn danger" onclick="logoutDrive('${d.id}')">注销</button></div>
+    <div class="set-row"><div class="tx"><b>移除同步根</b><p>注销 Cloud Files 注册,Explorer 恢复普通文件夹;本地已下载内容保留</p></div>
+      <button class="btn danger" onclick="unregDrive('${d.id}')">移除</button></div>
+  </div>`;
+  // 打开详情页就自动把远端目录拉出来(选择性同步;每次会话每盘只拉一次)
+  if(d.creds&&!LS_CACHE[id])loadRemoteDirs(id,true);
+}
+function detailPills(d){return (d.creds?pill(d.running?'running':d.attention?'attention':'off'):'<span class="pill off">未登录</span>')+
+  ` <span class="pill ${d.running?'ok':'off'}">${d.running?'自动回传已开启':'同步未运行'}</span>`}
+function quotaHtml(d,q){return `
+  <div style="font-size:24px;font-weight:650" class="display">${q.used_gb.toFixed(1)} GB <span style="font-size:12px;color:var(--muted);font-weight:400">/ ${q.total_gb.toFixed(1)} GB</span></div>
+  <div class="bar" style="margin-top:10px"><span style="width:${Math.min(100,q.used_gb/q.total_gb*100).toFixed(1)}%;background:${d.color}"></span></div>
+  <div class="divider"></div>
+  <div class="kv"><span>账号</span><b style="font-size:11px">${esc(q.account)}</b></div>
+  <div class="kv"><span>剩余可用</span><b>${(q.total_gb-q.used_gb).toFixed(1)} GB</b></div>
+  <div class="kv"><span>数据更新于</span><b>${agoText(q.cached_at)}(每 30 分钟自动刷新)</b></div>`}
+function agoText(ms){if(!ms)return '—';const m=Math.floor((Date.now()-ms)/60000);
+  if(m<1)return '刚刚';if(m<60)return m+' 分钟前';if(m<1440)return Math.floor(m/60)+' 小时前';return Math.floor(m/1440)+' 天前'}
+function miniTransfers(d){
+  const run=(d.progress?.running||[]).slice(0,3),rec=(d.progress?.recent||[]).slice(0,3);
+  if(!run.length&&!rec.length)return '<div class="empty">暂无传输记录</div>';
+  return run.map(t=>`<div class="trow"><div class="fic">${ic(t.kind.startsWith('下载')?'down':'up',16)}</div>
+    <div class="tx"><b>${esc(t.path)}</b><small>${t.kind} · ${speedOf(t)}</small></div>
+    <div class="pcol"><div class="bar"><span style="width:${(t.done/Math.max(1,t.total)*100).toFixed(0)}%"></span></div></div>
+    <span class="pill run">${(t.done/Math.max(1,t.total)*100).toFixed(0)}%</span></div>`).join('')
+  +rec.map(r=>`<div class="trow"><div class="fic">${ic(r.ok?'check':'alert',16)}</div>
+    <div class="tx"><b>${esc(r.path)}</b><small>${r.kind} · ${(r.bytes/1e6).toFixed(1)}MB · ${(r.ms/1000).toFixed(1)}s</small></div>
+    <span class="pill ${r.ok?'ok':'err'}">${r.ok?'完成':'失败'}</span></div>`).join('')}
+function quotaInitHtml(d){
+  const q=ACCOUNT[d.id]||d.quota;
+  if(q)return quotaHtml(d,q);
+  if(!d.creds)return '<div class="hint" style="margin:8px 0">未登录</div>';
+  return `<div class="hint" style="margin:8px 0;display:flex;align-items:center;gap:8px"><span class="busy"><span class="spin"></span>自动获取中…</span>(每 30 分钟从 API 刷新一次)</div>`}
+async function forceQuota(id){
+  const btn=document.querySelector(`#page-drive-${id} [data-role=verify]`);
+  busy(btn,true,'查询中…');
+  try{const q=await rpc('refresh_quota',{kind:id});ACCOUNT[id]=q;refreshQuotaUi(id)}
+  catch(e){toast('查询失败:'+e.message)}
+  busy(btn,false)}
+function refreshQuotaUi(id){
+  if(!ACCOUNT[id])return;
+  if(page==='overview')renderOverview();
+  else if(page==='drive:'+id){
+    const el=document.querySelector(`#page-drive-${id} [data-role=quota]`);
+    if(el)el.innerHTML=quotaHtml(__st(id),ACCOUNT[id])}}
+async function verifyAccount(id){return forceQuota(id)}
+async function refreshRemote(id,btn){
+  busy(btn,true,'重启同步中…');
+  try{const r=await rpc('refresh_remote',{kind:id});
+    toast(r||'已重启同步;几秒后重新打开文件夹');await poll()}
+  catch(e){toast('刷新失败:'+e.message)}
+  busy(btn,false)}
+async function saveSettings(id){
+  try{await rpc('save',{kind:id,
+    sync_root:val('fRoot'),root:val('fRemote'),
+    dir_ttl:+val('fDirTtl'),dlink_ttl:+val('fLinkTtl')});
+    toast('已保存;正在运行的同步会在几秒内自动重启生效');
+    await poll();renderDetail(id)}
+  catch(e){toast('保存失败:'+e.message)}}
+function val(id){return document.getElementById(id)?.value.trim()||''}
+async function loadRemoteDirs(id,auto){
+  if(LSLOADING[id])return;LSLOADING[id]=true;
+  const btn=document.querySelector(`#page-drive-${id} [data-role=ls]`);
+  if(btn)btn.innerHTML='<span class="busy"><span class="spin"></span></span>';
+  try{const list=await rpc('ls',{kind:id,path:__st(id).settings.root});
+    LS_CACHE[id]=list;
+    const box=document.querySelector(`#page-drive-${id} [data-role=lslist]`);
+    if(box)box.innerHTML=
+      list.filter(f=>f.is_dir).map(f=>`<div class="sel-row"><span class="ckbox on" onclick="this.classList.toggle('on');devStub()"></span>
+        <span>${ic('folder',15)}${esc(f.name)}</span><small>同步中(设计)</small></div>`).join('')
+      ||'<div class="hint">远端根下没有子目录</div>';
+    if(btn)btn.innerHTML=`${ic('refresh',13)}重新加载`}
+  catch(e){if(btn)btn.innerHTML=`${ic('refresh',13)}加载失败,重试`;
+    if(!auto)toast('列目录失败:'+e.message)}
+  LSLOADING[id]=false}
+async function logoutDrive(id){
+  if(!confirm('确定注销 '+dName(id)+'?将删除本地凭据并停止该盘同步(云端文件不受影响)。'))return;
+  try{await rpc('logout',{kind:id});delete ACCOUNT[id];
+    toast('已注销');await poll();
+    if(page==='drive:'+id)renderDetail(id)}catch(e){toast(e.message)}}
+async function unregDrive(id){
+  if(!confirm('确定移除 '+dName(id)+' 的同步根注册?Explorer 恢复普通文件夹,本地内容保留。'))return;
+  try{await rpc('unregister',{kind:id});toast('已移除同步根');await poll()}catch(e){toast(e.message)}}
+
+/* ================= 传输页 ================= */
+function renderTransfers(){
+  if(!S)return;
+  const run=allRunning(),rec=allRecent(),fail=rec.filter(r=>!r.ok);
+  document.getElementById('tActive').textContent=run.length;
+  document.getElementById('tDone').textContent=rec.filter(r=>r.ok).length;
+  document.getElementById('tFail').textContent=fail.length;
+  document.getElementById('tSpeed').textContent=run.length?run.length+' 个任务':'—';
+  document.getElementById('navTf').textContent=run.length;
+  const sel=document.getElementById('tDrive');const cur=sel.value||'all';
+  sel.innerHTML='<option value="all">所有网盘</option>'+S.drives.map(d=>`<option value="${d.id}">${d.name}</option>`).join('');
+  sel.value=S.drives.some(d=>d.id===cur)?cur:'all';
+  const q=(document.getElementById('tSearch').value||'').toLowerCase(),dv=sel.value;
+  const f=x=>x.path.toLowerCase().includes(q)&&(dv==='all'||x.drive===dv);
+  let html='';
+  if(tTab==='active'){
+    html=run.filter(f).map(t=>`<div class="trow">
+      <div class="fic">${ic(t.kind.startsWith('下载')?'down':'up',16)}</div>
+      <div class="tx"><b>${esc(t.path)}</b><small>${dName(t.drive)} · ${t.kind}</small></div>
+      <div class="pcol"><div class="bar"><span style="width:${(t.done/Math.max(1,t.total)*100).toFixed(0)}%"></span></div></div>
+      <div class="num">${speedOf(t)}<br>${(t.done/Math.max(1,t.total)*100).toFixed(0)}%</div>
+      <div class="ops"><button class="btn sm" onclick="devStub()">${ic('pause',13)}</button>
+      <button class="btn sm danger" onclick="devStub()">${ic('x',13)}</button></div></div>`).join('')
+      ||'<div class="empty">没有进行中的传输(双击云文件或修改本地文件会触发)</div>';
+  }else if(tTab==='recent'){
+    html=rec.filter(f).map(r=>`<div class="trow">
+      <div class="fic">${ic(r.ok?'check':'alert',16)}</div>
+      <div class="tx"><b>${esc(r.path)}</b><small>${dName(r.drive)} · ${r.kind} · ${(r.bytes/1e6).toFixed(1)}MB</small></div>
+      <div class="num">${(r.ms/1000).toFixed(1)}s</div>
+      <span class="pill ${r.ok?'ok':'err'}">${r.ok?'完成':'失败'}</span>
+      <div class="ops"><button class="btn sm" onclick="rpc('open',{path:__st('${r.drive}').settings.sync_root}).catch(()=>{})" title="打开网盘文件夹">${ic('folder',13)}</button></div></div>`).join('')||'<div class="empty">暂无记录</div>';
+  }else{
+    html=fail.filter(f).map(r=>`<div class="trow">
+      <div class="fic" style="color:var(--warn)">${ic('alert',16)}</div>
+      <div class="tx"><b>${esc(r.path)}</b><small>${dName(r.drive)} · ${r.kind} —— 失败,已进入自动退避重试(30s → 1h)</small></div>
+      <div class="ops"><button class="btn sm primary" onclick="devStub()">${ic('refresh',13)}立即重试 <span class="chip todo">○</span></button></div>
+      <span class="pill warn">自动重试</span></div>`).join('')||'<div class="empty">没有失败任务</div>';
+  }
+  document.getElementById('tRows').innerHTML=html;
+}
+document.querySelectorAll('#tTabs .tab').forEach(b=>b.onclick=()=>{
+  document.querySelectorAll('#tTabs .tab').forEach(x=>x.classList.remove('active'));
+  b.classList.add('active');tTab=b.dataset.tab;renderTransfers()});
+document.getElementById('tSearch').oninput=renderTransfers;
+document.getElementById('tDrive').onchange=renderTransfers;
+
+/* ================= 日志页 ================= */
+async function loadLogs(){
+  try{LOGS=await rpc('logs',{});renderLogs()}
+  catch(e){document.getElementById('lRows').innerHTML=`<div class="empty">加载失败:${esc(e.message)}</div>`}}
+function renderLogs(){
+  if(!LOGS)return;
+  const lv=document.getElementById('lLevel').value,dv=document.getElementById('lDrive').value;
+  const srcSel=document.getElementById('lDrive');
+  const opts=['<option value="all">所有来源</option>'].concat(LOGS.sources.map(s=>`<option value="${s.id}">${s.label}</option>`)).join('');
+  if(srcSel.innerHTML!==opts){const cur=srcSel.value;srcSel.innerHTML=opts;srcSel.value=cur||'all'}
+  const rows=[];
+  LOGS.sources.filter(s=>dv==='all'||s.id===dv).forEach(s=>{
+    s.lines.slice(-400).forEach(line=>{
+      const m=line.match(/(\d{2}:\d{2}:\d{2})[.\d]*\s+(TRACE|DEBUG| INFO| WARN|ERROR)\s+(.*)/);
+      if(!m)return;
+      const level=m[2].trim();
+      if(lv!=='all'&&level!==lv)return;
+      rows.push({t:m[1],lv:level,msg:m[3],src:s.label})})});
+  rows.reverse();
+  document.getElementById('lRows').innerHTML=rows.slice(0,300).map(r=>`
+   <div class="lrow"><span class="t">${r.t}</span>
+    <span class="lv ${r.lv==='ERROR'?'error':r.lv==='WARN'?'warn':'info'}">${{ERROR:'错误',WARN:'警告',INFO:'信息',DEBUG:'调试',TRACE:'跟踪'}[r.lv]||r.lv}</span>
+    <div>${esc(r.msg)}<span class="dr">· ${r.src}</span></div></div>`).join('')||'<div class="empty">没有匹配的日志</div>'}
+document.getElementById('lLevel').onchange=renderLogs;
+document.getElementById('lDrive').onchange=renderLogs;
+
+/* ================= 向导(首跑 / 添加 / 重新授权) ================= */
+function openWizard(mode,relogin){wMode=mode;wStep=mode==='first'?0:1;
+  wProv=relogin||(mode==='add'?null:null);
+  if(relogin)wStep=2;
+  document.getElementById('wizMode').textContent=mode==='first'?'首次运行':(relogin?'重新授权':'添加网盘');
+  document.getElementById('wizOverlay').classList.add('show');renderWizard()}
+function closeWizard(){document.getElementById('wizOverlay').classList.remove('show');poll()}
+function wizSteps(){const steps=wMode==='first'?['欢迎','选择网盘','登录','完成']:['选择网盘','账号授权','完成'];
+  document.getElementById('wizSteps').innerHTML=steps.map((s,i)=>{
+    const idx=wMode==='first'?i:i+1;
+    return `<span class="wdot ${idx<=wStep?'on':''}" title="${s}"></span>`}).join('')}
+function wizErr(msg){const e=document.getElementById('wizErr');if(e){e.textContent=msg;e.classList.add('show')}}
+function busy(btn,on,txt){if(!btn)return;
+  if(!btn.dataset.orig)btn.dataset.orig=btn.innerHTML;
+  btn.innerHTML=on?`<span class="busy"><span class="spin"></span>${txt||'处理中…'}</span>`:btn.dataset.orig}
+function renderWizard(){
+  wizSteps();
+  const body=document.getElementById('wizBody'),foot=document.getElementById('wizFoot');
+  if(wStep===0){
+    body.innerHTML=`<h1 style="font-size:22px">把网盘变成 Windows 里的文件夹</h1>
+    <p class="subtitle" style="margin-top:6px">像 OneDrive 一样:文件先以云图标出现,双击才下载;本地改动自动回传。</p>
+    <div class="edu">
+      <div><div class="ic">${ic('cloud',16)}</div><b>不占磁盘</b><small>占位符列目录,内容按需拉取</small></div>
+      <div><div class="ic">${ic('swap',16)}</div><b>双向自动</b><small>改动 ~2s 防抖回传,失败自动重试</small></div>
+      <div><div class="ic">${ic('check',16)}</div><b>多盘同挂</b><small>百度 + 联通同时在线,互不影响</small></div>
+    </div>`;
+    foot.innerHTML=`<span class="hint">托盘会常驻右下角,日常不用打开本窗口</span>
+      <button class="btn primary" onclick="wStep=1;renderWizard()">开始使用</button>`;
+  }
+  if(wStep===1){
+    body.innerHTML=`<h1 style="font-size:20px">${wMode==='first'?'添加第一个网盘':'选择网盘'}</h1>
+    <p class="subtitle" style="margin:6px 0 4px">${wMode==='first'?'稍后可以随时再添加,两个盘可以同时登录。':'两个盘可以同时登录、同时同步。'}</p>
+    <div class="prov-opts">
+      ${S?S.drives.map(d=>`<button class="popt ${wProv===d.id?'sel':''}" onclick="wProv='${d.id}';renderWizard()">
+        <div class="plogo" style="--pc:${d.color}">${d.short}</div>
+        <div style="flex:1"><b>${d.name}</b><small>${d.creds?'已登录(重新走授权流程)':'未登录'}</small></div>
+        ${d.creds?'<span class="pill ok">可用</span>':'<span class="pill run">待登录</span>'}</button>`).join(''):''}
+      <button class="popt dis"><div class="plogo" style="--pc:#65758b">W</div><div style="flex:1"><b>WebDAV</b><small>路线图中</small></div><span class="pill off">规划中</span></button>
+      <button class="popt dis"><div class="plogo" style="--pc:#7459c8">阿</div><div style="flex:1"><b>阿里云盘</b><small>路线图中</small></div><span class="pill off">规划中</span></button>
+    </div>`;
+    foot.innerHTML=`<button class="btn ghost" onclick="closeWizard()">${wMode==='first'?'稍后再说':'取消'}</button>
+      <button class="btn primary" ${wProv?'':'disabled'} onclick="wStep=2;renderWizard()">下一步:登录</button>`;
+  }
+  if(wStep===2&&wProv==='baidu'){
+    body.innerHTML=`<div style="display:flex;gap:12px;align-items:center;margin-bottom:14px">
+      <div class="plogo" style="--pc:#2b6ad1;width:44px;height:44px">度</div>
+      <div><h1 style="font-size:19px;margin:0">登录 · 百度网盘</h1>
+      <span class="hint">还没有 AppKey?到 pan.baidu.com/union 创建应用(个人开发者即可)</span></div></div>
+    <div class="field"><label>AppKey</label><input id="wAk" placeholder="开放平台应用的 AppKey"></div>
+    <div class="field"><label>AppSecret</label><input id="wSk" type="password" placeholder="留空 = 沿用已保存的"></div>
+    <div class="field"><label>① 打开浏览器授权</label>
+      <button class="btn" style="justify-content:center" id="wAuth" onclick="baiduAuth(this)">${ic('ext',15)}在浏览器中打开授权页</button>
+      <input id="wUrl" readonly style="margin-top:6px" placeholder="授权网址将显示在这里"></div>
+    <div class="field"><label>② 粘贴授权码</label><input id="wCode" placeholder="浏览器同意后页面显示的授权码(10 分钟内有效、一次性)"></div>
+    <div class="err-text" id="wizErr"></div>`;
+    foot.innerHTML=`<button class="btn" onclick="wStep=1;renderWizard()">← 重选网盘</button>
+      <button class="btn primary" id="wDone" onclick="baiduDone(this)">完成授权</button>`;
+  }
+  if(wStep===2&&wProv==='wopan'){
+    body.innerHTML=`<div style="display:flex;gap:12px;align-items:center;margin-bottom:14px">
+      <div class="plogo" style="--pc:#d6403f;width:44px;height:44px">联</div>
+      <div><h1 style="font-size:19px;margin:0">登录 · 联通云盘</h1><span class="hint">只要一个能收短信的手机号,无需申请应用</span></div></div>
+    <div class="field"><label>手机号</label><input id="wPhone" placeholder="11 位手机号"></div>
+    <div class="field"><label>验证码</label><div class="row">
+      <input id="wCode" placeholder="短信验证码(5 分钟内有效)">
+      <button class="btn" style="white-space:nowrap" id="wSms" onclick="wopanSms(this)">发送验证码</button></div></div>
+    <div class="note">${ic('info',14)}<div>登录后 token 自动续期;抓包党可用命令行 <code>bdfs --backend wopan login --token</code>。</div></div>
+    <div class="err-text" id="wizErr"></div>`;
+    foot.innerHTML=`<button class="btn" onclick="wStep=1;renderWizard()">← 重选网盘</button>
+      <button class="btn primary" id="wDone" onclick="wopanDone(this)">完成登录</button>`;
+  }
+  if(wStep===3){
+    const d=S?S.drives.find(x=>x.id===wProv):null;
+    body.innerHTML=`<div style="text-align:center;padding:14px 0 6px">
+      <div style="width:64px;height:64px;border-radius:50%;background:var(--ok-bg);color:var(--ok);display:grid;place-items:center;margin:0 auto 14px">${ic('check',30)}</div>
+      <h1 style="font-size:21px;margin:0 0 6px">「${d?d.name:''}」已就位</h1>
+      <p class="subtitle">登录成功${S&&S.tray_running?',托盘 2 秒内自动开始该盘同步':''} —— 不需要任何"启动"操作</p></div>
+    <div class="edu">
+      <div><div class="ic">☁</div><b>云图标 = 未下载</b><small>列表即时可见,不占磁盘</small></div>
+      <div><div class="ic">↓</div><b>双击 = 按需下载</b><small>下完自动打开</small></div>
+      <div><div class="ic">↑</div><b>拖入文件 = 上传</b><small>自动回传,失败自动重试</small></div>
+    </div>`;
+    foot.innerHTML=`<button class="btn" onclick="wStep=1;renderWizard()">再添加一个网盘</button>
+      <button class="btn primary" onclick="finishWizard()">完成</button>`;
+  }
+}
+async function baiduAuth(btn){
+  wizErr('');busy(btn,true,'打开浏览器…');
+  try{const r=await rpc('baidu_auth_url',{appkey:val('wAk'),secret:document.getElementById('wSk').value});
+    document.getElementById('wUrl').value=r.url;busy(btn,false)}
+  catch(e){busy(btn,false);wizErr(e.message)}}
+async function baiduDone(btn){
+  wizErr('');busy(btn,true,'换取 token 中(最长 60s)…');
+  try{await rpc('baidu_done',{code:val('wCode')});busy(btn,false);wStep=3;await poll();renderWizard()}
+  catch(e){busy(btn,false);wizErr(e.message+'(授权码可重新获取)')}}
+async function wopanSms(btn){
+  wizErr('');busy(btn,true,'发送中…');
+  try{await rpc('wopan_sms',{phone:val('wPhone')});
+    busy(btn,false);toast('验证码已发送,收到后填入并点「完成登录」')}
+  catch(e){busy(btn,false);wizErr(e.message)}}
+async function wopanDone(btn){
+  wizErr('');busy(btn,true,'登录中…');
+  try{await rpc('wopan_done',{phone:val('wPhone'),code:val('wCode')});
+    busy(btn,false);wStep=3;await poll();renderWizard()}
+  catch(e){busy(btn,false);wizErr(e.message+'(验证码错误可重发/重点完成登录)')}}
+async function finishWizard(){
+  closeWizard();
+  const d=S?.drives.find(x=>x.id===wProv);
+  if(d)rpc('open',{path:d.settings.sync_root}).catch(()=>{});
+}
+
+/* ================= 轮询与启动 ================= */
+/* 云端存储自动加载:state 带磁盘缓存(30 分钟 TTL),没有或过期就后台打一次 API。
+ * 在飞行中的请求挂 QLOADING 防止 2s 轮询重复打(API 配额金贵) */
+function maybeAutoQuota(){
+  if(!S)return;
+  S.drives.forEach(d=>{
+    if(!d.creds||QLOADING[d.id])return;
+    const q=ACCOUNT[d.id]||d.quota;
+    const stale=!q||!q.cached_at||(Date.now()-q.cached_at)>30*60*1000;
+    if(!q)ACCOUNT[d.id]=null;
+    if(stale){QLOADING[d.id]=true;
+      rpc('refresh_quota',{kind:d.id})
+        .then(r=>{ACCOUNT[d.id]=r;refreshQuotaUi(d.id)})
+        .catch(()=>{/* 打不就算了,下轮 poll 再试;详情页可见错误走 forceQuota */})
+        .finally(()=>{QLOADING[d.id]=false})}
+  })}
+async function poll(){
+  try{S=await rpc('state',{});renderNav();
+    maybeAutoQuota();
+    if(page==='overview')renderOverview();
+    else if(page==='transfers')renderTransfers();
+    else if(page.startsWith('drive:')){
+      // 只更新活性区域,不动表单(输入中不重绘)
+      const id=page.slice(6),d=__st(id);if(!d)return;
+      const p=document.querySelector(`#page-drive-${id} [data-role=pills]`);
+      if(p)p.innerHTML=detailPills(d);
+      const p2=document.querySelector(`#page-drive-${id} [data-role=pill2]`);
+      if(p2)p2.innerHTML=pill(d.running?'running':'off');
+      const rl=document.querySelector(`#page-drive-${id} [data-role=runline]`);
+      if(rl)rl.textContent=d.running?'运行中':'未运行';
+      const tg=document.querySelector(`#page-drive-${id} [data-role=toggle]`);
+      if(tg&&!tg.contains(document.activeElement))tg.innerHTML=d.running?ic('pause',15)+'暂停':ic('play',15)+'启动';
+      const mini=document.querySelector(`#page-drive-${id} [data-role=mini]`);
+      if(mini)mini.innerHTML=miniTransfers(d);
+    }
+  }catch(e){console.error(e)}}
+/* Rust 侧在窗口从隐藏恢复时调用:立即拉一次状态
+   (Chromium 把隐藏页的定时器节流到 ~1 次/分钟,不叫醒会显示旧数据) */
+window.__wake=poll;
+(async function init(){
+  await poll();
+  applyTheme(S?.theme||'system');
+  document.getElementById('themeSel').value=S?.theme||'system';
+  matchMedia('(prefers-color-scheme: dark)').addEventListener('change',()=>applyTheme(S?.theme||'system'));
+  if(S&&S.drives.every(d=>!d.creds))openWizard('first');
+  setInterval(poll,2000);
+})();
+</script>
+</body></html>
