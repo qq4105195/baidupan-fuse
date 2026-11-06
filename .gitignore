@@ -1,4 +1,2 @@
-/target
-.idea/
-/bdfs-aarch64
-/bdfs-aarch64-*
+/dist/
+/target/
